@@ -1,0 +1,5053 @@
+// ==UserScript==
+// @name         Gemini Web Auto-Confirm (Tasks / MCP)
+// @namespace    https://gemini.google.com/
+// @version      1.10.0
+// @description  Full-Auto Gemini Web Task Mode assistant (v1.10): ARIA/CDK-Overlay semantic selectors, single-click no-double-trigger dispatch, Action Ledger anti-duplicate state machine, layered MutationObserver reconciler, CSP-safe BG throttling & stall recovery hardening
+// @match        https://gemini.google.com/*
+// @grant        none
+// @run-at       document-idle
+// @downloadURL  https://github.com/acam-infra/gemini-auto-confirm/releases/latest/download/gemini_auto_confirm.user.js
+// @homepageURL  https://github.com/acam-infra/gemini-auto-confirm
+// @supportURL   https://github.com/acam-infra/gemini-auto-confirm/issues
+// @updateURL    https://github.com/acam-infra/gemini-auto-confirm/releases/latest/download/gemini_auto_confirm.user.js
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  // 若同一页面热更新重注入，先卸载旧实例的定时器、锁、事件监听与 Observer，避免双实例并存抖动
+  if (window.__geminiAutoConfirm && typeof window.__geminiAutoConfirm.__teardown === 'function') {
+    try {
+      window.__geminiAutoConfirm.__teardown();
+    } catch {}
+  }
+
+  const STORAGE_KEY_ENABLED = 'gemini_auto_confirm_enabled';
+  const STORAGE_KEY_BLOCK_DANGER = 'gemini_auto_confirm_block_danger_v12';
+  const STORAGE_KEY_AUTO_REFRESH = 'gemini_auto_confirm_auto_refresh';
+  const STORAGE_KEY_DEFAULT_HIGH_EFFORT = 'gemini_auto_confirm_default_high_effort';
+  const STORAGE_KEY_DEFAULT_TASK_MODE = 'gemini_auto_confirm_default_task_mode';
+  const STORAGE_KEY_DEFAULT_NEON_MODEL = 'gemini_auto_confirm_default_neon_model_v19';
+  const STORAGE_KEY_AUTO_FOLLOW_BOTTOM = 'gemini_auto_confirm_auto_follow_bottom_v19';
+  const STORAGE_KEY_REFRESH_CFG = 'gemini_auto_confirm_refresh_cfg_v12';
+  const STORAGE_KEY_NOTIFY_CFG = 'gemini_auto_confirm_notify_cfg';
+  const STORAGE_KEY_BADGE_VISIBLE = 'gemini_auto_confirm_badge_visible';
+  const STORAGE_KEY_TAB_INDICATOR = 'gemini_auto_confirm_tab_indicator_v13';
+  const STORAGE_KEY_TRACE_PANEL_OPEN = 'gemini_auto_confirm_trace_panel_open_v15';
+  const STORAGE_KEY_STEP_RECOVERY_CFG = 'gemini_auto_confirm_step_recovery_cfg_v17';
+  const SESSION_TRACE_PREFIX = 'gemini_auto_confirm_traces_v15:';
+  const SESSION_STEP_RECOVERY_PREFIX = 'gemini_auto_confirm_step_recovery_v17:';
+  const STORAGE_KEY_TAB_REGISTRY = 'gemini_auto_confirm_tab_registry_v06';
+  const STORAGE_KEY_EVENT_QUEUE = 'gemini_auto_confirm_event_queue_v06';
+  const STORAGE_KEY_SIDEBAR_TASKS = 'gemini_auto_confirm_sidebar_tasks_v10';
+
+  const SESSION_TAB_ID_KEY = 'gemini_auto_confirm_tab_id_v06';
+  const SESSION_KEY_PREFIX = 'gemini_auto_confirm_watch:';
+  const SESSION_CLICKED_PREFIX = 'gemini_auto_confirm_clicked:';
+  const LOCK_CLICK_PREFIX = 'gemini_auto_confirm_click_lock:';
+  const LOCK_LEADER_PREFIX = 'gemini_auto_confirm_leader:';
+  const NOTIFIED_DIGEST_PREFIX = 'gemini_auto_confirm_notified_v06:';
+  const BROADCAST_CHANNEL_NAME = 'gemini_auto_confirm_bus_v06';
+
+  // 默认基础开关（v0.7 新增：默认对话选择 High Effort + 默认选择 Task 模式）
+  const DEFAULT_ENABLED = true;
+  const DEFAULT_TAB_INDICATOR = true;
+  const DEFAULT_TRACE_PANEL_OPEN = false;
+  const SLEEP_GAP_THRESHOLD_MS = 120000;          // v1.10: 两次采样间隔 > 2 分钟判定为系统睡眠或标签页深度冻结（覆盖 60s 后台强节流）
+  const WAKE_RELOAD_GRACE_MS = 8000;              // 睡眠/冻结唤醒后缓冲 8s 再允许自动刷新，防网络未就绪刷出白页
+  const DEFAULT_STEP_STALL_TIMEOUT_SEC = 600;     // 单步超过 10 分钟无实质进展触发三段式自愈：刷新 -> 暂停取消 -> 发送 continue
+  const MAX_STEP_RECOVERIES_PER_RUN = 3;          // 单次无进展周期内最多连续触发 3 次自愈，防止死循环
+  const DEFAULT_BLOCK_DANGER = false; // v1.2 默认完全全自动点击，不拦截任何确认卡片
+  const DEFAULT_AUTO_REFRESH = true;
+  const DEFAULT_HIGH_EFFORT = true;
+  const DEFAULT_TASK_MODE = true;
+  const DEFAULT_NEON_MODEL = true;
+  const DEFAULT_AUTO_FOLLOW_BOTTOM = true;
+  const DEFAULT_BADGE_VISIBLE = true;
+
+  // 低频防刷屏指数刷新默认参数 (v1.2)：全局最小刷新间隔 120s，常规退避 180s(3m) -> 360s(6m) -> 720s(12m) -> 1440s(24m) -> 1800s(30m)
+  const DEFAULT_REFRESH_CFG = {
+    minIntervalSec: 120,           // 全局硬性最小刷新间隔 120 秒（2 分钟内绝不重复刷新）
+    baseSec: 180,                  // 基础退避起始间隔 180 秒（3 分钟）
+    factor: 2,
+    maxSec: 1800,
+    jitterRatio: 0.15,
+    suppressWhileStreamingSec: 45, // 过去 45s 内流式回复仍在增长时不打断刷新
+    maxStallRefreshes: 3,          // 连续刷新 3 次且内容哈希零变化视为真卡死，停止无效刷新
+  };
+
+  // 低噪通知默认配置（仅在「真正做完」与「真卡死/需人工接管」时边沿触发 1 次，过程绝不乱通知）
+  const DEFAULT_NOTIFY_CFG = {
+    desktopNotifyOnComplete: true,
+    desktopNotifyOnBlock: true,
+    defaultIssueId: '', // 留空则自动从当前对话提问或标题中提取 LAB-xxxx
+  };
+
+  const LOAD_GRACE_MS = 15000;                    // 页面加载基础水合宽限期 15s
+  const MAX_HYDRATION_WAIT_MS = 45000;            // 多 Tab 并发水合最大宽限 45s
+  const DONE_STABLE_MS = 35000;                   // 连续 35s 无运行信号且通过真完成门禁才判定「真正做完」
+  const DONE_STABLE_NO_GOAL_FOOTER_MS = 75000;    // Task 模式多步确认后若无 goal-status-footer，需连续 75s 静止且无确认卡
+  const CONTENT_QUIET_FOR_DONE_MS = 25000;        // 最后一条回复内容至少静止 25s 才允许进入完结倒计时
+  const POST_CLICK_COOLDOWN_MS = 30000;           // 点击确认按钮后至少 30s 内禁止刷新
+  const POST_CLICK_DONE_GUARD_MS = 45000;         // 点击确认按钮后 45s 内严禁判定 COMPLETED（防后台命令执行间隙误报）
+  const UNHYDRATED_CONFIRM_FAST_RELOAD_MS = 35000;// 后台未水合确认卡占位符持续 35s 仍未渲染按钮即触发水合刷新
+  const UNHYDRATED_RELOAD_COOLDOWN_MS = 60000;    // 后台 NEEDS_INPUT 确认卡快刷水合冷却 60s（避免确认卡死等 2 分钟）
+  const CLICK_LOCK_TTL_MS = 600000;               // v1.10: Action Ledger 已确认/未知态会话锁 TTL 10 分钟，免疫虚拟滚动重建
+  const INFLIGHT_CLICK_DEBOUNCE_MS = 4500;        // v1.10: 单次点击派发后的多信号观测窗口 4.5s（绝不在窗口内重派）
+  const LEADER_LEASE_MS = 90000;          // v1.10: 同会话多 Tab 主节点租约 90s（覆盖 Chrome 60s 后台强节流）
+  const LEDGER_STORAGE_PREFIX = 'gemini_auto_confirm_ledger_v110:';
+  const LEDGER_MAX_ENTRIES = 200;
+  const LOCK_CONTINUE_PREFIX = 'gemini_auto_confirm_continue_lock_v110:';
+  const CONTINUE_IDEMPOTENCY_TTL_MS = 60000;
+  const RECOVERY_FAILURE_COOLDOWN_MS = 120000;
+  const SCROLL_MAX_MS = 15000;            // 单次前台滚动追踪最大窗口 15s
+  const SCROLL_STABLE_MS = 2500;          // 高度与底部位置连续稳定 2.5s 视为滚动到位
+  const HEARTBEAT_MS = 10000;             // 10s 低频心跳
+
+  const ALLOW_TEXTS = new Set([
+    '允许', '允许一次', '始终允许', '继续', '确认', '运行', '执行', '是', '同意',
+    'Allow', 'Allow once', 'Always allow', 'Continue', 'Confirm', 'Run', 'Execute', 'Yes', 'Proceed', 'Approve'
+  ]);
+  const FORBIDDEN_BTN_RE = /(删除|永久删除|移除|清空|付款|支付|购买|注销|撤销|拒绝|不允许|取消|Delete|Remove|Erase|Pay|Purchase|Deny|Reject|Cancel|Disallow)/i;
+  const WELLBEING_DISMISS_TEXTS = new Set(['知道了', 'Got it', 'OK', 'Okay', 'Dismiss', '关闭', '继续']);
+  // 精准高危正则 (v1.2)：放行常规临时文件清理 (rm -f /tmp/... 或 rm -rf ./tmp)，仅拦截删根/删家目录/删系统目录、格式化、关机、强推与密钥外泄
+  const DANGER_RE = /(?:\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*\s+(?:\/(?:\*|\s|$|etc|usr|var|boot|home|root|mnt|c\b)|~(?:\/|\s|$)|\$HOME(?:\/|\s|$)|C:\\(?:Windows|Users\\[^\\\s]+(?:\s|$|\\\*)))|\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=[^\n]+of=\/dev\/|shutdown|reboot|poweroff|init\s+[06]|git\s+push\s+(?:--force|-f)\b|drop\s+(?:table|database)\b|truncate\s+table\b|Format-Volume)\b|curl\b[^\n]*(?:-d|--data)[^\n]*@(?:~|\/|\$HOME)[^\n]*(?:\.ssh|id_rsa|id_ed25519|\.env|credentials)|chmod\s+-R\s+777\s+\/(?:\s|$))/i;
+
+  // 连点风暴熔断与前台用户活跃保护阈值 (v1.1 新增)
+  const CLICK_STORM_WINDOW_MS = 30000;            // 30s 滑动窗口
+  const CLICK_STORM_MAX_COUNT = 120;              // 放宽并发点击上限，避免多工具并行弹窗误熔断
+  const MAX_CLICKS_PER_RUN = 999999;              // 单次任务不设点击总数上限，全程 100% 自动确认
+  const FAST_CONFIRM_POLL_MS = 1200;              // 1.2s 高频主动确认巡检，防止 DOM 漏触发 MutationObserver
+  const USER_ACTIVE_MENU_SUPPRESS_MS = 10000;     // 用户最近 10s 有真实输入/点击或聚焦输入框时，禁止自动弹菜单切模式
+  const USER_ACTIVE_RELOAD_SUPPRESS_MS = 45000;   // 用户最近 45s 内有真实鼠标/键盘/滚轮动作或选中文本时，禁止自动 reload
+  const CONV_PATH_RE = /^\/(?:u\/\d+\/)?app\/[^/?#]+/;
+  const APP_ROOT_PATH_RE = /^\/(?:u\/\d+\/)?app\/?$/;
+  const ISSUE_KEY_RE = /\b([A-Z]{2,10}-\d{2,6})\b/;
+
+  const handledNodes = new WeakSet();
+  const unverifiedClickedFingerprints = new Map(); // fp -> failCount (Layer 2 feedback verification)
+  const recentClickTimestamps = [];
+  let circuitBreakerTripped = false;
+  let circuitBreakerReason = '';
+  let lastUserInteractionTs = 0;
+  let lastEditorKeyTs = 0;
+  const pageBootAt = Date.now();
+  let zeroStateEnteredAt = pageBootAt;
+
+  function markUserInteraction() {
+    lastUserInteractionTs = Date.now();
+  }
+  function markEditorTypingIfApplicable(e) {
+    if (!e || !e.isTrusted) return;
+    if (e.type === 'keydown') {
+      const k = e.key || '';
+      if (k === 'Shift' || k === 'Control' || k === 'Alt' || k === 'Meta' || k === 'Tab' || k === 'Escape') return;
+    }
+    const t = e.target;
+    if (t && typeof t.closest === 'function' && (t.isContentEditable || t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.closest('rich-textarea, .text-input-field'))) {
+      lastEditorKeyTs = Date.now();
+    }
+  }
+  window.addEventListener('keydown', (e) => { markUserInteraction(); markEditorTypingIfApplicable(e); }, { capture: true, passive: true });
+  window.addEventListener('input', markEditorTypingIfApplicable, { capture: true, passive: true });
+  window.addEventListener('mousedown', (e) => { if (e && e.isTrusted) markUserInteraction(); }, { capture: true, passive: true });
+  window.addEventListener('wheel', markUserInteraction, { capture: true, passive: true });
+  window.addEventListener('pointerdown', (e) => { if (e && e.isTrusted) markUserInteraction(); }, { capture: true, passive: true });
+
+  // 零状态（/app 新建页）专用输入防打扰：仅在用户已有草稿、刚在输入框按键或选中文本时避让，
+  // 不被 Gemini 默认自动聚焦的空 .ql-editor（ql-blank）或点击「发起新对话」本身误拦截
+  function isUserTypingInZeroState(windowMs = 2200) {
+    if (hasUnsentUserDraft()) return true;
+    if (Date.now() - lastEditorKeyTs < windowMs) return true;
+    try {
+      const sel = window.getSelection();
+      if (sel && sel.toString().trim().length > 0) return true;
+    } catch {}
+    return false;
+  }
+
+  function isUserActivelyTypingOrInteracting(windowMs = USER_ACTIVE_MENU_SUPPRESS_MS) {
+    if (Date.now() - lastUserInteractionTs < windowMs) return true;
+    const activeEl = document.activeElement;
+    if (activeEl && (activeEl.isContentEditable || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT' || activeEl.closest('rich-textarea, .text-input-field'))) {
+      return true;
+    }
+    try {
+      const sel = window.getSelection();
+      if (sel && sel.toString().trim().length > 0) return true;
+    } catch {}
+    return false;
+  }
+
+  const inflightClickTimestamps = new Map(); // fp -> lastAttemptTs (2.4s debounce before retry)
+
+  function isForegroundReadingOrActive() {
+    // 仅以真实硬件输入事件（45s 内按键/鼠标点击/滚轮）或输入框聚焦/文本选中为准；
+    // 不再用静态 document.hasFocus() 一刀切，避免无人值守前台窗口永远不刷新
+    return isUserActivelyTypingOrInteracting(USER_ACTIVE_RELOAD_SUPPRESS_MS);
+  }
+
+  // 将 tabId 持久化在单 Tab 独立的 sessionStorage 中，保证同 Tab 刷新或热重载后仍保持同一 Leader 身份
+  function getOrInitTabId() {
+    try {
+      const existing = sessionStorage.getItem(SESSION_TAB_ID_KEY);
+      if (existing && existing.startsWith('tab_')) return existing;
+      const created = 'tab_' + pageBootAt.toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+      sessionStorage.setItem(SESSION_TAB_ID_KEY, created);
+      return created;
+    } catch {
+      return 'tab_' + pageBootAt.toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+    }
+  }
+  const tabId = getOrInitTabId();
+
+  let bc = null;
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      bc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    }
+  } catch {}
+
+  function loadBool(key, fallback) {
+    try {
+      const v = localStorage.getItem(key);
+      if (v === '1' || v === 'true') return true;
+      if (v === '0' || v === 'false') return false;
+    } catch {}
+    return fallback;
+  }
+
+  function sanitizeRefreshCfg(cfg) {
+    const minIntervalSec = Math.max(60, Math.min(3600, Number(cfg?.minIntervalSec) || DEFAULT_REFRESH_CFG.minIntervalSec));
+    const baseSec = Math.max(minIntervalSec, Math.min(3600, Number(cfg?.baseSec) || DEFAULT_REFRESH_CFG.baseSec));
+    const factor = Math.max(1.2, Math.min(5, Number(cfg?.factor) || DEFAULT_REFRESH_CFG.factor));
+    const maxSec = Math.max(baseSec, Math.min(7200, Number(cfg?.maxSec) || DEFAULT_REFRESH_CFG.maxSec));
+    const rawJitter = cfg?.jitterRatio !== undefined ? Number(cfg.jitterRatio) : DEFAULT_REFRESH_CFG.jitterRatio;
+    const jitterRatio = Math.max(0, Math.min(0.4, Number.isFinite(rawJitter) ? rawJitter : DEFAULT_REFRESH_CFG.jitterRatio));
+    const suppressWhileStreamingSec = Math.max(
+      15,
+      Math.min(300, Number(cfg?.suppressWhileStreamingSec) || DEFAULT_REFRESH_CFG.suppressWhileStreamingSec)
+    );
+    const maxStallRefreshes = Math.max(
+      1,
+      Math.min(10, Number(cfg?.maxStallRefreshes) || DEFAULT_REFRESH_CFG.maxStallRefreshes)
+    );
+    return { minIntervalSec, baseSec, factor, maxSec, jitterRatio, suppressWhileStreamingSec, maxStallRefreshes };
+  }
+
+  function loadRefreshCfg() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_REFRESH_CFG);
+      if (raw) return sanitizeRefreshCfg(JSON.parse(raw));
+    } catch {}
+    return { ...DEFAULT_REFRESH_CFG };
+  }
+
+  function sanitizeNotifyCfg(cfg) {
+    return {
+      desktopNotifyOnComplete:
+        cfg?.desktopNotifyOnComplete !== undefined ? !!cfg.desktopNotifyOnComplete : DEFAULT_NOTIFY_CFG.desktopNotifyOnComplete,
+      desktopNotifyOnBlock:
+        cfg?.desktopNotifyOnBlock !== undefined ? !!cfg.desktopNotifyOnBlock : DEFAULT_NOTIFY_CFG.desktopNotifyOnBlock,
+      defaultIssueId: String(cfg?.defaultIssueId || '').trim().toUpperCase(),
+    };
+  }
+
+  function loadNotifyCfg() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_NOTIFY_CFG);
+      if (raw) return sanitizeNotifyCfg(JSON.parse(raw));
+    } catch {}
+    return { ...DEFAULT_NOTIFY_CFG };
+  }
+
+  function hashString(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  function getSessionKey(pathname = location.pathname) {
+    return SESSION_KEY_PREFIX + pathname;
+  }
+
+  function loadWatchSession(pathname = location.pathname) {
+    try {
+      const raw = sessionStorage.getItem(getSessionKey(pathname));
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (p && typeof p === 'object') {
+          return {
+            active: !!p.active,
+            hadSubstantiveRun: !!p.hadSubstantiveRun,
+            step: Math.max(0, Number(p.step) || 0),
+            refreshCount: Math.max(0, Number(p.refreshCount) || 0),
+            unchangedRefreshStreak: Math.max(0, Number(p.unchangedRefreshStreak) || 0),
+            lastRefreshContentHash: p.lastRefreshContentHash || '',
+            lastResponseCount: Math.max(0, Number(p.lastResponseCount) || 0),
+            lastPureLength: Math.max(0, Number(p.lastPureLength) || 0),
+            lastFastHealReloadTs: Math.max(0, Number(p.lastFastHealReloadTs) || 0),
+            totalClickedInRun: Math.max(0, Number(p.totalClickedInRun) || 0),
+            runStartedAt: p.runStartedAt || null,
+            lastRefreshAt: p.lastRefreshAt || null,
+            scrollPending: !!p.scrollPending,
+            deferredScrollUntilVisible: !!p.deferredScrollUntilVisible,
+          };
+        }
+      }
+    } catch {}
+    return {
+      active: false,
+      hadSubstantiveRun: false,
+      step: 0,
+      refreshCount: 0,
+      unchangedRefreshStreak: 0,
+      lastRefreshContentHash: '',
+      lastResponseCount: 0,
+      lastPureLength: 0,
+      lastFastHealReloadTs: 0,
+      totalClickedInRun: 0,
+      runStartedAt: null,
+      lastRefreshAt: null,
+      scrollPending: false,
+      deferredScrollUntilVisible: false,
+    };
+  }
+
+  function saveWatchSession(pathname, data) {
+    try {
+      sessionStorage.setItem(
+        getSessionKey(pathname),
+        JSON.stringify({
+          active: !!data.active,
+          hadSubstantiveRun: !!data.hadSubstantiveRun,
+          step: Math.max(0, Number(data.step) || 0),
+          refreshCount: Math.max(0, Number(data.refreshCount) || 0),
+          unchangedRefreshStreak: Math.max(0, Number(data.unchangedRefreshStreak) || 0),
+          lastRefreshContentHash: data.lastRefreshContentHash || '',
+          lastResponseCount: Math.max(0, Number(data.lastResponseCount) || 0),
+          lastPureLength: Math.max(0, Number(data.lastPureLength) || 0),
+          lastFastHealReloadTs: Math.max(0, Number(data.lastFastHealReloadTs) || 0),
+          totalClickedInRun: Math.max(0, Number(data.totalClickedInRun) || 0),
+          runStartedAt: data.runStartedAt || null,
+          lastRefreshAt: data.lastRefreshAt || null,
+          scrollPending: !!data.scrollPending,
+          deferredScrollUntilVisible: !!data.deferredScrollUntilVisible,
+        })
+      );
+    } catch {}
+  }
+
+  function computeDelaySec(step, cfg, applyJitter = true) {
+    const minFloor = Math.max(60, Number(cfg?.minIntervalSec) || DEFAULT_REFRESH_CFG.minIntervalSec);
+    const raw = cfg.baseSec * Math.pow(cfg.factor, Math.max(0, step));
+    const capped = Math.min(cfg.maxSec, raw);
+    if (!applyJitter || !cfg.jitterRatio) {
+      return Math.max(minFloor, Math.round(capped));
+    }
+    const delta = capped * cfg.jitterRatio * (Math.random() * 2 - 1);
+    return Math.max(minFloor, Math.round(capped + delta));
+  }
+
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.closest('[hidden], [aria-hidden="true"], .ng-hide')) return false;
+
+    let cur = el;
+    let depth = 0;
+    while (cur && cur !== document.documentElement && depth < 6) {
+      const st = getComputedStyle(cur);
+      if (
+        st.display === 'none' ||
+        st.visibility === 'hidden' ||
+        st.opacity === '0' ||
+        st.maxHeight === '0px' ||
+        (depth === 0 && st.pointerEvents === 'none')
+      ) {
+        return false;
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+
+    if (!document.hidden) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+    }
+    return true;
+  }
+
+  function isConversationPage(pathname = location.pathname) {
+    return CONV_PATH_RE.test(pathname);
+  }
+
+  function isAppRootPage(pathname = location.pathname) {
+    return APP_ROOT_PATH_RE.test(pathname);
+  }
+
+  // ==================== 0. 跨 Tab 选主锁与指纹去重 ====================
+
+  function acquireOrCheckLeader(pathname = location.pathname) {
+    if (!isConversationPage(pathname)) return true;
+    const key = LOCK_LEADER_PREFIX + pathname;
+    const now = Date.now();
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const age = now - (Number(parsed?.ts) || 0);
+        if (parsed && parsed.tabId && parsed.tabId !== tabId && age < LEADER_LEASE_MS) {
+          const canPreempt = !document.hidden && parsed.hidden === true && age > 8000;
+          if (!canPreempt) return false;
+        }
+      }
+      localStorage.setItem(key, JSON.stringify({ tabId, ts: now, hidden: !!document.hidden }));
+      return true;
+    } catch {
+      return true;
+    }
+  }
+
+  function releaseLeaderIfOwned(pathname = currentPath) {
+    const key = LOCK_LEADER_PREFIX + pathname;
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.tabId === tabId) localStorage.removeItem(key);
+      }
+    } catch {}
+  }
+
+  // v1.10: 轻量只读浅层 open shadowRoot 兜底（不 monkey-patch attachShadow，仅在 Light DOM 未命中时补查）
+  function queryAllWithShallowShadow(root, selector, maxDepth = 2) {
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    const light = Array.from(root.querySelectorAll(selector));
+    if (light.length > 0) return light;
+    const results = [];
+    const walk = (node, depth) => {
+      if (depth > maxDepth || !node || typeof node.querySelectorAll !== 'function') return;
+      const all = node.querySelectorAll('*');
+      for (let i = 0; i < all.length; i++) {
+        const el = all[i];
+        if (el.tagName && el.tagName.includes('-') && el.shadowRoot) {
+          results.push(...el.shadowRoot.querySelectorAll(selector));
+          walk(el.shadowRoot, depth + 1);
+        }
+      }
+    };
+    walk(root, 1);
+    return results;
+  }
+
+  // v1.10: 稳定业务指纹（脱离动态 DOM 序号与 200 字头部截断碰撞，锚定回复轮次 + 头尾内容签名）
+  function getCardFingerprint(card, btn, _idxWithinType) {
+    const container = card || btn;
+    const respEl = container && typeof container.closest === 'function' ? container.closest('model-response') : null;
+    let turnIdx = -1;
+    if (respEl) {
+      const allResps = Array.from(document.querySelectorAll('model-response'));
+      turnIdx = allResps.indexOf(respEl);
+    }
+    let norm = '';
+    try {
+      const clone = container.cloneNode(true);
+      clone.querySelectorAll('mat-icon, .mat-icon, .google-symbols, svg, mat-progress-spinner, .thinking-dots-animation').forEach((n) => n.remove());
+      norm = (clone.innerText || clone.textContent || '')
+        .replace(/\b\d+\s*(?:s|ms|秒|分)\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    } catch {
+      norm = ((container?.innerText || container?.textContent || '').replace(/\s+/g, ' ').trim());
+    }
+    const contentSig = norm.length + ':' + hashString(norm.slice(0, 160) + '|' + norm.slice(-160));
+    const tag = (card?.tagName || 'CARD').toLowerCase();
+    const btnSig = btn?.getAttribute('data-test-id') || extractCleanButtonText(btn) || btn?.getAttribute('aria-label') || 'btn';
+    return location.pathname + '|T' + turnIdx + '|' + tag + '|' + hashString(btnSig) + '|' + contentSig;
+  }
+
+  // v1.10: Action Ledger 状态机（pending / confirmed / unknown，单 Key 会话存储 + 自动 GC + 跨 Tab 同步）
+  const actionLedger = new Map();
+
+  function getLedgerStorageKey(pathname = location.pathname) {
+    return LEDGER_STORAGE_PREFIX + pathname;
+  }
+
+  function loadLedgerFromStorage(pathname = location.pathname) {
+    const now = Date.now();
+    try {
+      const raw = sessionStorage.getItem(getLedgerStorageKey(pathname));
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, rec] of Object.entries(parsed)) {
+          if (rec && Number(rec.expiresAt) > now) {
+            actionLedger.set(k, rec);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  function persistLedgerToStorage(pathname = location.pathname) {
+    const now = Date.now();
+    const obj = {};
+    const valid = [];
+    for (const [k, rec] of actionLedger.entries()) {
+      if (!rec || Number(rec.expiresAt) <= now) {
+        actionLedger.delete(k);
+        continue;
+      }
+      if (k.startsWith(pathname + '|') || !k.includes('|')) {
+        valid.push([k, rec]);
+      }
+    }
+    valid.sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+    for (const [k, rec] of valid.slice(0, LEDGER_MAX_ENTRIES)) {
+      obj[k] = rec;
+    }
+    try {
+      sessionStorage.setItem(getLedgerStorageKey(pathname), JSON.stringify(obj));
+    } catch {}
+  }
+
+  function setLedgerEntry(fp, status, ttlMs = CLICK_LOCK_TTL_MS, type = 'confirm_card') {
+    const now = Date.now();
+    const prev = actionLedger.get(fp);
+    const rec = {
+      type,
+      status, // 'pending' | 'confirmed' | 'unknown'
+      attempts: (prev?.attempts || 0) + (status === 'pending' ? 1 : 0),
+      updatedAt: now,
+      expiresAt: now + ttlMs,
+    };
+    actionLedger.set(fp, rec);
+    persistLedgerToStorage(location.pathname);
+    try {
+      if (typeof bc !== 'undefined' && bc) {
+        bc.postMessage({ type: 'LEDGER_UPDATE', tabId, pathname: location.pathname, fp, rec });
+      }
+    } catch {}
+    return rec;
+  }
+
+  loadLedgerFromStorage(location.pathname);
+
+  function isFingerprintRecentlyClicked(fp) {
+    const now = Date.now();
+    const rec = actionLedger.get(fp);
+    if (rec) {
+      if (now < Number(rec.expiresAt || 0)) {
+        // 非幂等动作在 pending / confirmed / unknown 任一有效期内均严禁重复派发
+        return true;
+      }
+      actionLedger.delete(fp);
+    }
+    try {
+      const sTs = Number(sessionStorage.getItem(SESSION_CLICKED_PREFIX + fp) || 0);
+      if (sTs > 0 && now - sTs < CLICK_LOCK_TTL_MS) return true;
+    } catch {}
+    return false;
+  }
+
+  function markFingerprintClicked(fp) {
+    setLedgerEntry(fp, 'confirmed', CLICK_LOCK_TTL_MS, 'confirm_card');
+  }
+
+  // ==================== 1. 默认对话 High Effort + 默认 Task 模式控制器 (v0.7 核心新增) ====================
+
+  let modeDefaultsBusy = false;
+  let modeDefaultsTimer = null;
+  let lastSegmentedRowNode = null;
+  let autoTaskAppliedForCurrentZeroState = false;
+  let userManuallyChoseChatMode = false;
+  let userManuallyChoseEffort = false;
+  let userManuallyChoseModel = false;
+  let autoNeonAppliedForCurrentZeroState = false;
+  const effortCheckedPaths = new Set();
+
+  const defaultsState = {
+    currentConversationMode: 'UNKNOWN', // 'TASK' | 'CHAT' | 'UNKNOWN'
+    detectedEffortText: '',
+    isHighEffortInChat: false,
+    isNeonModelSelected: false,
+    autoHighEffortCount: 0,
+    autoTaskModeCount: 0,
+    autoNeonModelCount: 0,
+    lastAutoHighEffortAt: null,
+    lastAutoTaskModeAt: null,
+    lastAutoNeonModelAt: null,
+    userManuallyChoseChatMode: false,
+    userManuallyChoseEffort: false,
+    userManuallyChoseModel: false,
+  };
+
+  function getSegmentedModeButtons() {
+    const row =
+      document.querySelector('gem-segmented-button-row') ||
+      document.querySelector('[role="radiogroup"], [role="tablist"]');
+    const segBtns = Array.from(
+      document.querySelectorAll(
+        'gem-segmented-button button, [role="radiogroup"] button, [role="radiogroup"] [role="radio"], [role="tablist"] [role="tab"]'
+      )
+    );
+    const getLabel = (b) => ((b.innerText || b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+    const chatBtn =
+      document.querySelector('gem-segmented-button[data-value="0"] button, button[jslog^="370079;"]') ||
+      segBtns.find((b) => /^(对话|Chat)$/i.test((b.innerText || b.textContent || '').trim()) || /^(对话|Chat)$/i.test((b.getAttribute('aria-label') || '').trim())) ||
+      null;
+    const taskBtn =
+      document.querySelector('gem-segmented-button[data-value="40"] button, button[jslog^="370080;"]') ||
+      segBtns.find((b) => /^(任务|Task|Tasks)$/i.test((b.innerText || b.textContent || '').trim()) || /^(任务|Task|Tasks)$/i.test(getLabel(b))) ||
+      null;
+    return { row, chatBtn, taskBtn };
+  }
+
+  function isSegButtonSelected(btn) {
+    if (!btn) return false;
+    if (
+      btn.getAttribute('aria-pressed') === 'true' ||
+      btn.getAttribute('aria-checked') === 'true' ||
+      btn.getAttribute('aria-selected') === 'true'
+    ) return true;
+    const host = btn.closest('gem-segmented-button');
+    if (host && host.classList.contains('gem-segmented-button-selected')) return true;
+    return false;
+  }
+
+  function hasTaskModeConversationIndicators() {
+    return !!document.querySelector(
+      'computer-use-action-menu, remy-plan-pill, remy-confirmation-card-v2, remy-confirmation-card, remy-goal-status-footer, [data-test-id="remy-vm-command-execution-button"]'
+    );
+  }
+
+  function getModePickerButton() {
+    return (
+      document.querySelector('button[data-test-id="bard-mode-menu-button"]') ||
+      document.querySelector('bard-mode-switcher button[aria-haspopup="menu"]') ||
+      document.querySelector('bard-mode-switcher button.input-area-switch') ||
+      document.querySelector('bard-mode-switcher button') ||
+      null
+    );
+  }
+
+  function inspectCurrentModeAndEffort() {
+    const { row, chatBtn, taskBtn } = getSegmentedModeButtons();
+    const modeBtn = getModePickerButton();
+    const modeBtnText = modeBtn ? (modeBtn.innerText || '').replace(/\s+/g, ' ').trim() : '';
+    const modeBtnAria = modeBtn ? (modeBtn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim() : '';
+    const combinedModeLabel = (modeBtnText + ' ' + modeBtnAria).trim();
+
+    // 在「对话」模式下，选中高思考等级时按钮文案为 "Neon 高" / "Carbon 高" / "Hydrogen 高" / "Neon High"
+    const isHighEffortLabel =
+      /(?:^|\s|“|"|')(?:Neon|Carbon|Hydrogen|Gemini|Pro|Flash|Ultra)?\s*(?:高|High)(?:$|”|"|'|\s)/i.test(
+        combinedModeLabel
+      ) || /\bHigh\b|高[”"']?$/i.test(modeBtnText);
+
+    const isAutoModelSelected = /^(自动|Auto)$/i.test(modeBtnText);
+
+    let convMode = 'UNKNOWN';
+    if (chatBtn && taskBtn && isElementVisible(taskBtn)) {
+      if (isSegButtonSelected(taskBtn)) convMode = 'TASK';
+      else if (isSegButtonSelected(chatBtn)) convMode = 'CHAT';
+    } else if (hasTaskModeConversationIndicators()) {
+      convMode = 'TASK';
+    } else if (document.querySelectorAll('user-query, model-response').length > 0) {
+      convMode = 'CHAT';
+    } else if (modeBtn) {
+      convMode = 'CHAT';
+    }
+
+    const isNeonModelSelected = /\bNeon\b/i.test(combinedModeLabel);
+    defaultsState.currentConversationMode = convMode;
+    defaultsState.detectedEffortText = modeBtnText;
+    defaultsState.isNeonModelSelected = isNeonModelSelected;
+    if (convMode === 'CHAT') {
+      defaultsState.isHighEffortInChat = isHighEffortLabel;
+    }
+    defaultsState.userManuallyChoseChatMode = userManuallyChoseChatMode;
+    defaultsState.userManuallyChoseEffort = userManuallyChoseEffort;
+    defaultsState.userManuallyChoseModel = userManuallyChoseModel;
+
+    return {
+      row,
+      chatBtn,
+      taskBtn,
+      modeBtn,
+      modeBtnText,
+      modeBtnAria,
+      convMode,
+      isHighEffortLabel,
+      isAutoModelSelected,
+      isNeonModelSelected,
+      hasZeroStateSeg: !!(chatBtn && taskBtn && isElementVisible(taskBtn)),
+    };
+  }
+
+  function isOtherMenuOverlayOpen() {
+    const plusBtn = document.querySelector('simplified-input-menu button[aria-expanded="true"]');
+    if (plusBtn) return true;
+    const modeBtn = getModePickerButton();
+    const ownControlsId = modeBtn?.getAttribute('aria-controls') || '';
+    const overlays = document.querySelectorAll(
+      '.cdk-overlay-container [role="menu"], .cdk-overlay-container [role="listbox"], .cdk-overlay-container [role="dialog"], .cdk-overlay-container [role="alertdialog"]'
+    );
+    for (const ov of overlays) {
+      if (!isElementVisible(ov)) continue;
+      if (ownControlsId && ov.id === ownControlsId) continue;
+      if (ov.querySelector('gem-menu-item[data-mode-id], gem-menu-item[value="thinking_level"]')) continue;
+      return true;
+    }
+    return false;
+  }
+
+  function applyHighEffortViaMenu(checkedKeyToRecord, onDone) {
+    const modeBtn = getModePickerButton();
+    if (!modeBtn || modeBtn.disabled || modeBtn.getAttribute('aria-disabled') === 'true') {
+      if (onDone) onDone(false);
+      return;
+    }
+
+    const combined = ((modeBtn.innerText || '') + ' ' + (modeBtn.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+    if (/\bHigh\b|高[”"']?$/i.test((modeBtn.innerText || '').trim()) || /高[”"']?$/i.test(combined)) {
+      defaultsState.isHighEffortInChat = true;
+      if (checkedKeyToRecord) effortCheckedPaths.add(checkedKeyToRecord);
+      if (onDone) onDone(true);
+      return;
+    }
+
+    const isZeroStateNow = isAppRootPage(location.pathname) && document.querySelectorAll('user-query, model-response').length === 0;
+    const typingBlocked = isZeroStateNow ? isUserTypingInZeroState() : isUserActivelyTypingOrInteracting();
+    if (modeDefaultsBusy || isOtherMenuOverlayOpen() || hasUnsentUserDraft() || typingBlocked || detectRunningSignals().length > 0) {
+      scheduleEnsureDefaults(260);
+      if (onDone) onDone(false);
+      return;
+    }
+
+    modeDefaultsBusy = true;
+    let clickedHigh = false;
+
+    try {
+      if (modeBtn.getAttribute('aria-expanded') !== 'true') {
+        modeBtn.click();
+      }
+    } catch {
+      modeDefaultsBusy = false;
+      if (onDone) onDone(false);
+      return;
+    }
+
+    setTimeout(() => {
+      try {
+        const tlHeader = document.querySelector('bard-mode-switcher gem-menu-item[value="thinking_level"], gem-menu-item[jslog^="323337;"]');
+        if (tlHeader) {
+          tlHeader.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: true }));
+        }
+
+        let effortRadios = Array.from(
+          document.querySelectorAll(
+            'bard-mode-switcher gem-menu-item[role="menuitemradio"][jslog^="323336;"], .cdk-overlay-container gem-menu-item[role="menuitemradio"][jslog^="323336;"]'
+          )
+        );
+        if (effortRadios.length === 0) {
+          effortRadios = Array.from(
+            document.querySelectorAll('.cdk-overlay-container [role="menuitemradio"], bard-mode-switcher [role="menuitemradio"]')
+          ).filter((el) => !el.hasAttribute('data-mode-id'));
+        }
+
+        let highItem = effortRadios.find((el) => {
+          const lbl = (el.querySelector('.label')?.textContent || '').trim();
+          const sub = (el.querySelector('.sublabel')?.textContent || '').trim();
+          return lbl === '高' || /^high$/i.test(lbl) || /超级详尽|thorough|detailed/i.test(sub);
+        });
+        if (!highItem && effortRadios.length >= 3) {
+          highItem = effortRadios[effortRadios.length - 1];
+        }
+
+        if (checkedKeyToRecord) {
+          effortCheckedPaths.add(checkedKeyToRecord);
+        }
+
+        if (highItem) {
+          const alreadyChecked =
+            highItem.getAttribute('aria-checked') === 'true' || highItem.classList.contains('selected');
+          if (!alreadyChecked) {
+            highItem.click();
+            clickedHigh = true;
+            defaultsState.autoHighEffortCount += 1;
+            defaultsState.lastAutoHighEffortAt = new Date().toISOString();
+            console.log('[Gemini Auto-Confirm v1.2] Auto-selected High Effort (高)');
+          }
+          defaultsState.isHighEffortInChat = true;
+        }
+      } catch {}
+
+      setTimeout(() => {
+        try {
+          const btnNow = getModePickerButton();
+          if (btnNow && btnNow.getAttribute('aria-expanded') === 'true') {
+            btnNow.click();
+          }
+        } catch {}
+        modeDefaultsBusy = false;
+        inspectCurrentModeAndEffort();
+        renderBadgeText();
+        if (onDone) onDone(clickedHigh);
+        scheduleEnsureDefaults(90);
+      }, 120);
+    }, 220);
+  }
+
+  function applyNeonModelViaMenu(onDone) {
+    const modeBtn = getModePickerButton();
+    if (!modeBtn || modeBtn.disabled || modeBtn.getAttribute('aria-disabled') === 'true') {
+      if (onDone) onDone(false);
+      return;
+    }
+
+    const combined = ((modeBtn.innerText || '') + ' ' + (modeBtn.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+    if (/\bNeon\b/i.test(combined)) {
+      autoNeonAppliedForCurrentZeroState = true;
+      defaultsState.isNeonModelSelected = true;
+      if (onDone) onDone(true);
+      return;
+    }
+
+    const isZeroStateNow = isAppRootPage(location.pathname) && document.querySelectorAll('user-query, model-response').length === 0;
+    const typingBlocked = isZeroStateNow ? isUserTypingInZeroState() : isUserActivelyTypingOrInteracting();
+    if (modeDefaultsBusy || isOtherMenuOverlayOpen() || hasUnsentUserDraft() || typingBlocked || detectRunningSignals().length > 0) {
+      scheduleEnsureDefaults(260);
+      if (onDone) onDone(false);
+      return;
+    }
+
+    modeDefaultsBusy = true;
+    let clickedNeon = false;
+
+    try {
+      if (modeBtn.getAttribute('aria-expanded') !== 'true') {
+        modeBtn.click();
+      }
+    } catch {
+      modeDefaultsBusy = false;
+      if (onDone) onDone(false);
+      return;
+    }
+
+    setTimeout(() => {
+      try {
+        let modelItems = Array.from(
+          document.querySelectorAll(
+            '.cdk-overlay-container gem-menu-item[role="menuitemradio"][data-mode-id], bard-mode-switcher gem-menu-item[role="menuitemradio"][data-mode-id]'
+          )
+        );
+        if (modelItems.length === 0) {
+          modelItems = Array.from(
+            document.querySelectorAll(
+              '.cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container .mat-mdc-menu-item, bard-mode-switcher [role="menuitemradio"]'
+            )
+          );
+        }
+        const neonItem =
+          modelItems.find((el) => /\bNeon\b/i.test((el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim())) ||
+          modelItems.find((el) => el.getAttribute('data-mode-id') === '797f3d0293f288ad') ||
+          null;
+
+        if (neonItem) {
+          const alreadyChecked =
+            neonItem.getAttribute('aria-checked') === 'true' || neonItem.classList.contains('selected');
+          if (!alreadyChecked) {
+            neonItem.click();
+            clickedNeon = true;
+            defaultsState.autoNeonModelCount += 1;
+            defaultsState.lastAutoNeonModelAt = new Date().toISOString();
+            console.log('[Gemini Auto-Confirm v1.9] Auto-selected Neon model');
+          }
+          autoNeonAppliedForCurrentZeroState = true;
+          defaultsState.isNeonModelSelected = true;
+        }
+      } catch {}
+
+      setTimeout(() => {
+        try {
+          const btnNow = getModePickerButton();
+          if (btnNow && btnNow.getAttribute('aria-expanded') === 'true') {
+            btnNow.click();
+          }
+        } catch {}
+        modeDefaultsBusy = false;
+        const afterInfo = inspectCurrentModeAndEffort();
+        if (afterInfo.isNeonModelSelected) {
+          autoNeonAppliedForCurrentZeroState = true;
+        }
+        renderBadgeText();
+        if (onDone) onDone(clickedNeon || afterInfo.isNeonModelSelected);
+        scheduleEnsureDefaults(160);
+      }, 160);
+    }, 260);
+  }
+
+  function ensureConversationDefaults() {
+    if (!state.enabled) return;
+    if (modeDefaultsBusy) {
+      scheduleEnsureDefaults(180);
+      return;
+    }
+    if (!isConversationPage(location.pathname) && !isAppRootPage(location.pathname)) return;
+    if (detectRunningSignals().length > 0) return;
+
+    const info = inspectCurrentModeAndEffort();
+
+    // 检测是否进入了新的一轮零状态对话（例如点了「发起新对话」导致 <gem-segmented-button-row> 重新挂载）
+    if (info.row && info.row !== lastSegmentedRowNode) {
+      lastSegmentedRowNode = info.row;
+      zeroStateEnteredAt = Date.now();
+      autoTaskAppliedForCurrentZeroState = false;
+      autoNeonAppliedForCurrentZeroState = false;
+      userManuallyChoseChatMode = false;
+      userManuallyChoseEffort = false;
+      userManuallyChoseModel = false;
+    } else if (!info.row && lastSegmentedRowNode) {
+      lastSegmentedRowNode = null;
+    }
+
+    // 场景 A：新建对话零状态（仅限 /app 根路由且页面尚无历史问答，防止存量会话误触）
+    // v1.10.0：改用 isUserTypingInZeroState()，避免前台自动聚焦空 .ql-editor 或点击「发起新对话」误拦截默认切 Task/Neon
+    if (isAppRootPage(location.pathname) && document.querySelectorAll('user-query, model-response').length === 0) {
+      if (isUserTypingInZeroState()) return;
+
+      if (!info.hasZeroStateSeg) {
+        // /app 仍在 Angular 水合期，分段按钮尚未挂载：持续重试，并在模式按钮已就绪时也可先切 Neon
+        if (state.defaultNeonModel && !autoNeonAppliedForCurrentZeroState && !userManuallyChoseModel && info.modeBtn && !info.isNeonModelSelected) {
+          applyNeonModelViaMenu();
+        }
+        if (Date.now() - zeroStateEnteredAt < 25000) {
+          scheduleEnsureDefaults(350);
+        }
+        return;
+      }
+
+      // 1) 优先直切 Task 模式，且等待按钮真实处于选中态才锁死 autoTaskAppliedForCurrentZeroState
+      if (
+        state.defaultTaskMode &&
+        !autoTaskAppliedForCurrentZeroState &&
+        !userManuallyChoseChatMode &&
+        info.taskBtn
+      ) {
+        if (isSegButtonSelected(info.taskBtn)) {
+          autoTaskAppliedForCurrentZeroState = true;
+        } else if (!hasUnsentUserDraft() && !isOtherMenuOverlayOpen()) {
+          const modeBtn = getModePickerButton();
+          if (modeBtn && modeBtn.getAttribute('aria-expanded') === 'true') {
+            try {
+              modeBtn.click();
+            } catch {}
+          }
+          const editorBefore = document.querySelector('rich-textarea .ql-editor, .text-input-field [contenteditable="true"]');
+          const hadEmptyEditorFocus = !!(
+            editorBefore &&
+            (document.activeElement === editorBefore || editorBefore.contains(document.activeElement)) &&
+            !hasUnsentUserDraft()
+          );
+          info.taskBtn.click();
+          setTimeout(() => {
+            const latest = getSegmentedModeButtons();
+            if (latest.taskBtn && isSegButtonSelected(latest.taskBtn)) {
+              autoTaskAppliedForCurrentZeroState = true;
+              defaultsState.autoTaskModeCount += 1;
+              defaultsState.lastAutoTaskModeAt = new Date().toISOString();
+              console.log('[Gemini Auto-Confirm v1.10.0] Auto-selected Task mode');
+              if (hadEmptyEditorFocus && !document.hidden) {
+                try {
+                  const editorAfter = document.querySelector('rich-textarea .ql-editor, .text-input-field [contenteditable="true"]');
+                  if (editorAfter && !isOtherMenuOverlayOpen()) {
+                    editorAfter.focus({ preventScroll: true });
+                  }
+                } catch {}
+              }
+            }
+            inspectCurrentModeAndEffort();
+            renderBadgeText();
+            scheduleEnsureDefaults(180);
+          }, 180);
+          return;
+        }
+      }
+
+      // 2) v1.9 自动切换至 Neon 模型（无论刚切入 Task 还是打开即为默认模型，只要非 Neon 且用户未手动改模型）
+      if (
+        state.defaultNeonModel &&
+        !autoNeonAppliedForCurrentZeroState &&
+        !userManuallyChoseModel
+      ) {
+        if (!info.modeBtn || !info.modeBtnText) {
+          if (Date.now() - zeroStateEnteredAt < 20000) {
+            scheduleEnsureDefaults(260);
+            return;
+          }
+        } else if (info.isNeonModelSelected) {
+          autoNeonAppliedForCurrentZeroState = true;
+        } else {
+          applyNeonModelViaMenu();
+          return;
+        }
+      }
+
+      // 仅当未开启 defaultTaskMode（或用户手动切回对话）时，才对 Chat 模式尝试设置 High Effort
+      if (
+        (!state.defaultTaskMode || userManuallyChoseChatMode) &&
+        info.convMode === 'CHAT' &&
+        state.defaultHighEffort &&
+        !userManuallyChoseEffort
+      ) {
+        if (!info.modeBtn || !info.modeBtnText) {
+          if (Date.now() - zeroStateEnteredAt < 12000) {
+            scheduleEnsureDefaults(180);
+            return;
+          }
+        } else if (!info.isHighEffortLabel && !info.isAutoModelSelected) {
+          const zeroStateEffortKey = '__zero_state__:' + info.modeBtnText;
+          if (!effortCheckedPaths.has(zeroStateEffortKey)) {
+            applyHighEffortViaMenu(zeroStateEffortKey, () => {
+              inspectCurrentModeAndEffort();
+              renderBadgeText();
+            });
+            return;
+          }
+        }
+      }
+      return;
+    }
+
+    // 场景 B：存量「对话」模式会话（/app/<id> 且非 Task 模式会话），确保默认思考等级为「高」
+    if (isUserActivelyTypingOrInteracting()) return;
+    if (
+      isConversationPage(location.pathname) &&
+      info.convMode === 'CHAT' &&
+      state.defaultHighEffort &&
+      !userManuallyChoseEffort &&
+      !info.isHighEffortLabel &&
+      !info.isAutoModelSelected &&
+      info.modeBtn &&
+      !effortCheckedPaths.has(location.pathname)
+    ) {
+      applyHighEffortViaMenu(location.pathname);
+    }
+  }
+
+  function scheduleEnsureDefaults(delayMs = 220) {
+    if (modeDefaultsTimer) clearTimeout(modeDefaultsTimer);
+    modeDefaultsTimer = setTimeout(() => {
+      modeDefaultsTimer = null;
+      ensureConversationDefaults();
+    }, delayMs);
+  }
+
+  // 监听用户的真实手动点击（e.isTrusted === true），尊重用户显式切换「对话」或手动调整思考等级，并在点「发起新对话」时重置
+  function onDocumentUserClickCapture(e) {
+    if (!e || !e.isTrusted) return;
+    const target = e.target;
+    if (!target || typeof target.closest !== 'function') return;
+
+    // 1. 用户点击「发起新对话」或左上角 Gemini 徽标 -> 重置新会话状态，使新会话重新默认应用 High Effort + Task 模式
+    const newChatTrigger = target.closest(
+      'gem-nav-list-item[data-test-id="new-chat-button"], a[href="/app"], [data-test-id="side-nav-sparkle-button"]'
+    );
+    if (newChatTrigger) {
+      zeroStateEnteredAt = Date.now();
+      autoTaskAppliedForCurrentZeroState = false;
+      autoNeonAppliedForCurrentZeroState = false;
+      userManuallyChoseChatMode = false;
+      userManuallyChoseEffort = false;
+      userManuallyChoseModel = false;
+      effortCheckedPaths.clear();
+      scheduleEnsureDefaults(350);
+      return;
+    }
+
+    // 2. 用户手动点击「对话」分段按钮 -> 尊重用户留在「对话」模式，不再强切回「任务」，但自动确保「对话」模式处于 High Effort
+    const segBtn = target.closest('gem-segmented-button button, button[jslog^="370079;"], button[jslog^="370080;"]');
+    if (segBtn) {
+      const jslog = segBtn.getAttribute('jslog') || '';
+      const txt = (segBtn.innerText || '').trim();
+      const hostVal = segBtn.closest('gem-segmented-button')?.getAttribute('data-value');
+      if (jslog.startsWith('370079;') || hostVal === '0' || /^(对话|Chat)$/i.test(txt)) {
+        userManuallyChoseChatMode = true;
+        autoTaskAppliedForCurrentZeroState = true;
+        defaultsState.userManuallyChoseChatMode = true;
+        // 切回「对话」模式后，延迟 260ms 检查并确保「对话」模式的思考等级为「高」
+        setTimeout(() => {
+          const info = inspectCurrentModeAndEffort();
+          if (state.defaultHighEffort && !userManuallyChoseEffort && info.convMode === 'CHAT' && !info.isHighEffortLabel) {
+            applyHighEffortViaMenu('__manual_chat__:' + location.pathname);
+          } else {
+            renderBadgeText();
+          }
+        }, 260);
+      } else if (jslog.startsWith('370080;') || hostVal === '40' || /^(任务|Task|Tasks)$/i.test(txt)) {
+        userManuallyChoseChatMode = false;
+        autoTaskAppliedForCurrentZeroState = true;
+        defaultsState.userManuallyChoseChatMode = false;
+        setTimeout(() => {
+          inspectCurrentModeAndEffort();
+          renderBadgeText();
+        }, 150);
+      }
+      return;
+    }
+
+    // 3. 用户手动在模式菜单中点击了某个思考等级选项（例如手动选了「低」或「中」）-> 标记尊重用户选择
+    const effortItem = target.closest('gem-menu-item[role="menuitemradio"][jslog^="323336;"]');
+    if (effortItem) {
+      userManuallyChoseEffort = true;
+      defaultsState.userManuallyChoseEffort = true;
+      setTimeout(() => {
+        inspectCurrentModeAndEffort();
+        renderBadgeText();
+      }, 150);
+      return;
+    }
+
+    // 4. 用户手动切换了模型（如从 4 Neon 切到 4 Carbon）-> 若在「对话」模式下且未手动锁死低思考等级，自动为其补选 High Effort
+    const modelItem = target.closest('gem-menu-item[role="menuitemradio"][data-mode-id]');
+    if (modelItem) {
+      const pickedTxt = (modelItem.innerText || modelItem.textContent || '').replace(/\s+/g, ' ').trim();
+      userManuallyChoseModel = !/\bNeon\b/i.test(pickedTxt);
+      defaultsState.userManuallyChoseModel = userManuallyChoseModel;
+      effortCheckedPaths.clear();
+      setTimeout(() => {
+        const info = inspectCurrentModeAndEffort();
+        if (
+          state.defaultHighEffort &&
+          !userManuallyChoseEffort &&
+          info.convMode === 'CHAT' &&
+          !info.isHighEffortLabel &&
+          !info.isAutoModelSelected
+        ) {
+          applyHighEffortViaMenu('__model_switch__:' + location.pathname);
+        } else {
+          renderBadgeText();
+        }
+      }, 300);
+    }
+  }
+
+  document.addEventListener('click', onDocumentUserClickCapture, true);
+
+  // ==================== 2. 自动确认与人工接管阻碍检测 ====================
+
+  function isBlockedByDangerGuard(card) {
+    if (!state.blockDanger) return false;
+    const cardText = card?.innerText || '';
+    return DANGER_RE.test(cardText);
+  }
+
+  const REJECT_BTN_RE = /(?:^|\b)(?:deny|reject|cancel|disallow|decline|don't\s+allow|never|close|dismiss)(?:\b|$)|^(?:否|不，谢谢|不用了)$|(?:拒绝|不允许|取消|关闭)/i;
+  const NON_CONFIRM_UI_BTN_RE = /(?:^|\b)(?:show\s+more|show\s+less|collapse|expand|copy|details|hide|more\s+options|feedback|learn\s+more)(?:\b|$)|(?:收起文字|展开文字|收起|展开|显示更多|显示更少|查看详情|隐藏详情|复制|拷贝|更多选项|反馈|了解更多)/i;
+  const CONFIRM_ACTION_RE = /(?:^|\b)(?:allow(?:\s+once)?|always\s+allow|continue|confirm|run|execute|send|create|update|save|yes|proceed|approve|start|let'?s\s+go|accept|ok|okay|submit|apply|authorize|connect|retry)(?:\b|$)|^(?:允许|允许一次|始终允许|继续|确认|运行|执行|发送|创建|更新|保存|是|同意|好|开始|连接|授权|批准|提交|重试)$|(?:允许|继续|确认|运行|执行|授权|批准|同意)/i;
+
+  function extractCleanButtonText(btn) {
+    if (!btn) return '';
+    try {
+      const clone = btn.cloneNode(true);
+      clone.querySelectorAll('mat-icon, .mat-icon, .google-symbols, svg, i').forEach((n) => n.remove());
+      const cleaned = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+      if (cleaned) return cleaned;
+    } catch {}
+    return (btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function isExplicitRejectOrCancelButton(btn) {
+    if (!btn) return true;
+    // v1.10: ARIA 防误点：折叠/展开按钮与 Split-Button 下拉箭头绝不是确认按钮
+    if (btn.hasAttribute('aria-expanded') || btn.hasAttribute('aria-haspopup')) return true;
+    const jslog = btn.getAttribute('jslog') || '';
+    const testId = (btn.getAttribute('data-test-id') || '').toLowerCase();
+    if (jslog.startsWith('329111;')) return true;
+    if (btn.closest('.confirmation-secondary-button, .secondary-button, .cancel-button, .reject-button')) return true;
+    if (/(?:cancel|deny|reject|disallow|decline|close|expand|collapse|copy|menu|dropdown)/.test(testId)) return true;
+    const txt = extractCleanButtonText(btn);
+    const aria = (btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    for (const s of [txt, aria]) {
+      if (!s) continue;
+      if (FORBIDDEN_BTN_RE.test(s) || REJECT_BTN_RE.test(s) || NON_CONFIRM_UI_BTN_RE.test(s)) return true;
+    }
+    return false;
+  }
+
+  function isSafeConfirmButtonText(btn) {
+    if (!btn || isExplicitRejectOrCancelButton(btn)) return false;
+    const txt = extractCleanButtonText(btn);
+    const aria = (btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    if (!txt && !aria) return false;
+    return (txt && (ALLOW_TEXTS.has(txt) || CONFIRM_ACTION_RE.test(txt))) || (aria && (ALLOW_TEXTS.has(aria) || CONFIRM_ACTION_RE.test(aria)));
+  }
+
+  function isInflightClickCoolingDown(fp) {
+    if (!fp) return false;
+    const lastAttempt = inflightClickTimestamps.get(fp) || 0;
+    return lastAttempt > 0 && Date.now() - lastAttempt < INFLIGHT_CLICK_DEBOUNCE_MS;
+  }
+
+  function isClickable(btn, fp, allowAnyNonReject = false) {
+    if (!btn || handledNodes.has(btn)) return false;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+    if (isExplicitRejectOrCancelButton(btn)) return false;
+    if (!isElementVisible(btn)) return false;
+    if (!allowAnyNonReject && !isSafeConfirmButtonText(btn)) return false;
+    if (fp && (isFingerprintRecentlyClicked(fp) || isInflightClickCoolingDown(fp))) return false;
+    return true;
+  }
+
+  // v1.10: 默认单次原生 el.click()（杜绝 Angular Material / jsaction 5事件连发双触发与 (0,0) 坐标问题）
+  // 仅在幂等动作二次重试或非原生 [role="button"] 时按真实中心坐标回退 pointerdown -> pointerup -> click
+  function dispatchRobustClick(btn, { fallbackPointer = false, scroll = true } = {}) {
+    if (!btn || !btn.isConnected) return false;
+    if (scroll) {
+      try {
+        if (!document.hidden && !isUserActivelyTypingOrInteracting(5000) && typeof btn.scrollIntoView === 'function') {
+          btn.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+        }
+      } catch {}
+    }
+    const isNativeButton = (btn.tagName || '').toUpperCase() === 'BUTTON';
+    if (!fallbackPointer && isNativeButton) {
+      btn.click();
+      return true;
+    }
+    try {
+      const rect = typeof btn.getBoundingClientRect === 'function' ? btn.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+      const coords = {
+        clientX: Math.round(rect.left + rect.width / 2),
+        clientY: Math.round(rect.top + rect.height / 2),
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: window,
+        button: 0,
+      };
+      if (typeof PointerEvent === 'function') {
+        btn.dispatchEvent(new PointerEvent('pointerdown', { ...coords, buttons: 1, isPrimary: true, pointerType: 'mouse' }));
+        btn.dispatchEvent(new PointerEvent('pointerup', { ...coords, buttons: 0, isPrimary: true, pointerType: 'mouse' }));
+      }
+      if (isNativeButton) {
+        btn.click();
+      } else {
+        btn.dispatchEvent(new MouseEvent('click', { ...coords, buttons: 0, detail: 1 }));
+      }
+      return true;
+    } catch {
+      btn.click();
+      return true;
+    }
+  }
+
+  let lastDangerBlockedCount = 0;
+
+  function findConfirmButtons() {
+    const candidates = [];
+    const dangerBlockedCards = [];
+    const seenBtns = new Set();
+
+    const cardSelector = 'remy-confirmation-card-v2, remy-confirmation-card, tool-confirmation-card, confirmation-card, .attachment-container.action-card';
+    queryAllWithShallowShadow(document, cardSelector, 2).forEach((card, idx) => {
+      const isBroadActionCard =
+        card.matches && card.matches('.attachment-container.action-card') &&
+        !card.matches('remy-confirmation-card-v2, remy-confirmation-card, tool-confirmation-card, confirmation-card');
+      const allBtns = queryAllWithShallowShadow(card, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 2).filter(
+        (b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !isExplicitRejectOrCancelButton(b)
+      );
+      const btn =
+        allBtns.find((b) => (b.getAttribute('jslog') || '').startsWith('329110;')) ||
+        allBtns.find((b) => b.closest('confirmation-split-button .confirmation-primary-button, confirmation-split-button')) ||
+        allBtns.find((b) => isSafeConfirmButtonText(b)) ||
+        (!isBroadActionCard
+          ? card.querySelector('.primary-button button:not([disabled]), button.primary-button:not([disabled]), button[color="primary"]:not([disabled]), button.mat-primary:not([disabled]), button[mat-flat-button]:not([disabled])')
+          : null) ||
+        null;
+
+      if (!btn || seenBtns.has(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true' || isExplicitRejectOrCancelButton(btn)) return;
+      if (isBlockedByDangerGuard(card)) {
+        dangerBlockedCards.push(card);
+        return;
+      }
+      const fp = getCardFingerprint(card, btn, idx);
+      // 宽泛 .attachment-container.action-card 强制要求安全确认文案
+      if (isClickable(btn, fp, !isBroadActionCard)) {
+        seenBtns.add(btn);
+        candidates.push({ card, btn, fp });
+      }
+    });
+
+    queryAllWithShallowShadow(document, 'mcp-consent-card button[data-test-id="mcp-consent-card-continue-button"], mcp-consent-card [role="button"][data-test-id="mcp-consent-card-continue-button"]', 2).forEach((btn, idx) => {
+      if (seenBtns.has(btn)) return;
+      const card = btn.closest('mcp-consent-card');
+      if (isBlockedByDangerGuard(card)) {
+        dangerBlockedCards.push(card);
+        return;
+      }
+      const fp = getCardFingerprint(card, btn, idx);
+      if (isClickable(btn, fp, true)) {
+        seenBtns.add(btn);
+        candidates.push({ card, btn, fp });
+      }
+    });
+
+    queryAllWithShallowShadow(document, 'actuation-consent-card button[data-test-id="lets-go-button"], actuation-consent-card [role="button"][data-test-id="lets-go-button"]', 2).forEach((btn, idx) => {
+      if (seenBtns.has(btn)) return;
+      const card = btn.closest('actuation-consent-card');
+      if (isBlockedByDangerGuard(card)) {
+        dangerBlockedCards.push(card);
+        return;
+      }
+      const fp = getCardFingerprint(card, btn, idx);
+      if (isClickable(btn, fp, true)) {
+        seenBtns.add(btn);
+        candidates.push({ card, btn, fp });
+      }
+    });
+
+    queryAllWithShallowShadow(document, 'agentic-confirmation-widget', 2).forEach((card, idx) => {
+      const btn = card.querySelector('button[data-test-id="action-button"], [role="button"][data-test-id="action-button"]');
+      if (!btn || seenBtns.has(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
+      if (isBlockedByDangerGuard(card)) {
+        dangerBlockedCards.push(card);
+        return;
+      }
+      const fp = getCardFingerprint(card, btn, idx);
+      if (isClickable(btn, fp, true)) {
+        seenBtns.add(btn);
+        candidates.push({ card, btn, fp });
+      }
+    });
+
+    lastDangerBlockedCount = dangerBlockedCards.length;
+    return candidates;
+  }
+
+  let dismissedNudgeCount = 0;
+  let lastDismissedNudgeAt = null;
+
+  function findWellbeingNudgeButtons() {
+    const btns = [];
+    const seen = new Set();
+
+    // 1. Direct component match: <digital-wellbeing-nudge> or [jslog^="301728;"]
+    document.querySelectorAll('digital-wellbeing-nudge, .digital-wellbeing-nudge-container, [jslog^="301728;"]').forEach((nudge) => {
+      const btn =
+        nudge.querySelector('button.dismiss-button, .digital-wellbeing-nudge-actions button, button[color="primary"], button[mat-button]') ||
+        Array.from(nudge.querySelectorAll('button')).find((b) => WELLBEING_DISMISS_TEXTS.has((b.innerText || '').replace(/\s+/g, ' ').trim())) ||
+        nudge.querySelector('button:not([disabled])');
+      if (btn && !seen.has(btn) && !handledNodes.has(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && isElementVisible(btn)) {
+        seen.add(btn);
+        btns.push({ container: nudge, btn });
+      }
+    });
+
+    // 2. Fallback: mat-dialog-container / [role="dialog"] matching "休息一下" / "Take a break" text
+    document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]').forEach((dlg) => {
+      const txt = (dlg.innerText || '').replace(/\s+/g, ' ').trim();
+      const isWellbeingText =
+        (/(休息一下|Take a break)/i.test(txt) && /(聊了好一会儿|AI 助理|而不是真人|chatting with Gemini|AI assistant, not a human)/i.test(txt)) ||
+        !!dlg.querySelector('digital-wellbeing-nudge, .digital-wellbeing-nudge-container, [jslog^="301728;"]');
+      if (!isWellbeingText) return;
+      const btn =
+        dlg.querySelector('button.dismiss-button, .digital-wellbeing-nudge-actions button') ||
+        Array.from(dlg.querySelectorAll('button')).find((b) => WELLBEING_DISMISS_TEXTS.has((b.innerText || '').replace(/\s+/g, ' ').trim()));
+      if (btn && !seen.has(btn) && !handledNodes.has(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && isElementVisible(btn)) {
+        seen.add(btn);
+        btns.push({ container: dlg, btn });
+      }
+    });
+
+    return btns;
+  }
+
+  function dismissWellbeingNudgesIfPresent() {
+    if (!state.enabled) return 0;
+    const found = findWellbeingNudgeButtons();
+    let count = 0;
+    for (const { btn } of found) {
+      handledNodes.add(btn);
+      dismissedNudgeCount += 1;
+      lastDismissedNudgeAt = new Date().toISOString();
+      state.dismissedNudgeCount = dismissedNudgeCount;
+      state.lastDismissedNudgeAt = lastDismissedNudgeAt;
+      count += 1;
+      console.log('[Gemini Auto-Confirm v1.2] dismissing digital-wellbeing-nudge (休息一下):', (btn.innerText || '').trim());
+      try {
+        btn.click();
+      } catch {}
+    }
+    return count;
+  }
+
+  function detectHumanTakeoverBlockers() {
+    const reasons = [];
+    // Angular 自定义组件空壳常驻 DOM，必须同时有实际渲染文本与可点击操作按钮才算真正弹出接管横幅
+    const takeoverBanners = document.querySelectorAll('spark-waiting-for-user-banner');
+    for (const banner of takeoverBanners) {
+      const txt = (banner.innerText || '').trim();
+      const actionBtn = banner.querySelector('button:not([disabled])');
+      if (txt.length > 0 && actionBtn && isElementVisible(banner) && isElementVisible(actionBtn)) {
+        reasons.push('remote-browser-takeover');
+        break;
+      }
+    }
+    if (lastDangerBlockedCount > 0) {
+      reasons.push('danger-command-blocked');
+    }
+    if (circuitBreakerTripped) {
+      reasons.push('click-storm-circuit-breaker:' + (circuitBreakerReason || 'tripped'));
+    }
+    return reasons;
+  }
+
+  // ==================== 3. 内容指纹追踪（防抖动 + 真完成判定 + 流式活跃抑制刷新） ====================
+
+  let lastObservedContentHash = '';
+  let lastContentChangeTs = Date.now();
+
+  function scanSidebarTaskList() {
+    const result = {};
+    try {
+      const oldRaw = localStorage.getItem(STORAGE_KEY_SIDEBAR_TASKS);
+      if (oldRaw) {
+        const parsed = JSON.parse(oldRaw);
+        if (parsed && typeof parsed === 'object') Object.assign(result, parsed);
+      }
+    } catch {}
+    try {
+      const links = document.querySelectorAll('a[href*="/app/"]');
+      const nowIso = new Date().toISOString();
+      for (const a of links) {
+        const href = a.getAttribute('href') || '';
+        const m = href.match(/\/app\/([a-zA-Z0-9_-]{8,32})/);
+        if (!m) continue;
+        const hexId = m[1];
+        const convId = hexId.startsWith('c_') ? hexId : 'c_' + hexId;
+        const pathname = '/app/' + hexId;
+        const badge = a.querySelector('remy-goal-status-badge');
+        let badgeState = 'NONE';
+        if (badge) {
+          if (badge.querySelector('.in-progress, .spinning, mat-icon[fonticon="progress_activity"], [gemtooltip*="通话中"], [gemtooltip*="进行中"], [gemtooltip*="In progress"]')) {
+            badgeState = 'IN_PROGRESS';
+          } else if (badge.querySelector('.needs-input, mat-icon[fonticon="flag"], [gemtooltip*="需要输入"], [gemtooltip*="Needs input"]')) {
+            badgeState = 'NEEDS_INPUT';
+          } else if (badge.querySelector('.unread, [gemtooltip*="未读"], [gemtooltip*="Unread"]')) {
+            badgeState = 'UNREAD_DONE';
+          } else {
+            badgeState = 'TASK_ITEM';
+          }
+        }
+        const clone = a.cloneNode(true);
+        clone.querySelectorAll('remy-goal-status-badge, mat-icon, button').forEach((n) => n.remove());
+        const title = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        if (!title) continue;
+        result[convId] = {
+          convId,
+          hexId,
+          pathname,
+          url: 'https://gemini.google.com' + pathname,
+          title,
+          badgeState,
+          isTask: !!badge || badgeState !== 'NONE',
+          updatedAt: nowIso,
+        };
+      }
+      localStorage.setItem(STORAGE_KEY_SIDEBAR_TASKS, JSON.stringify(result));
+    } catch {}
+    return result;
+  }
+
+  function detectSidebarGoalBadgeState(pathname = location.pathname) {
+    try {
+      let badge = document.querySelector('a[href="' + pathname + '"] remy-goal-status-badge');
+      if (!badge) {
+        const convId = (pathname.split('/app/')[1] || '').split(/[/?#]/)[0];
+        if (convId) {
+          badge = document.querySelector('a[href*="/app/' + convId + '"] remy-goal-status-badge');
+        }
+      }
+      if (!badge) return 'NONE';
+      if (
+        badge.querySelector(
+          '.in-progress, .spinning, mat-icon[fonticon="progress_activity"], [gemtooltip*="通话中"], [gemtooltip*="进行中"], [gemtooltip*="In progress"]'
+        )
+      ) {
+        return 'IN_PROGRESS';
+      }
+      if (
+        badge.querySelector(
+          '.needs-input, mat-icon[fonticon="flag"], [gemtooltip*="需要输入"], [gemtooltip*="Needs input"]'
+        )
+      ) {
+        return 'NEEDS_INPUT';
+      }
+      if (badge.querySelector('.unread, [gemtooltip*="未读"], [gemtooltip*="Unread"]')) {
+        return 'UNREAD_DONE';
+      }
+      return 'TASK_ITEM';
+    } catch {}
+    return 'NONE';
+  }
+
+  // ==================== 3.2 跨 Tab 侧边栏状态广播与后台实时完成感知 (v1.6) ====================
+  const remoteSidebarState = {
+    ts: 0,
+    fromVisible: false,
+    items: Object.create(null), // convId -> badgeState
+  };
+  let lastSidebarBroadcastTs = 0;
+  let lastSidebarBroadcastDigest = '';
+  let sawServerActiveForCurrentConv = false;
+  let remoteDoneConfirmStreak = 0;
+
+  function getCurrentConvId(pathname = location.pathname) {
+    const hexId = ((pathname.split('/app/')[1] || '').split(/[/?#]/)[0]).trim();
+    return hexId ? (hexId.startsWith('c_') ? hexId : 'c_' + hexId) : null;
+  }
+
+  function getEffectiveSidebarBadgeState(pathname = location.pathname) {
+    const localState = detectSidebarGoalBadgeState(pathname);
+    const convId = getCurrentConvId(pathname);
+    const now = Date.now();
+    // 若当前在后台 Tab 且收到 30s 内由前台可见 Tab 广播的侧边栏快照，优先采信前台最新服务端状态（解决后台 Angular 不重绘痛点）
+    if (
+      convId &&
+      document.hidden &&
+      now - remoteSidebarState.ts <= 30000 &&
+      Object.prototype.hasOwnProperty.call(remoteSidebarState.items, convId) &&
+      (localState === 'NONE' || remoteSidebarState.items[convId] === 'UNREAD_DONE' || remoteSidebarState.fromVisible)
+    ) {
+      return remoteSidebarState.items[convId];
+    }
+    return localState;
+  }
+
+  function broadcastSidebarSnapshotIfFresh(force = false) {
+    if (!bc) return;
+    const now = Date.now();
+    const minGap = document.hidden ? 8000 : 4000;
+    if (!force && now - lastSidebarBroadcastTs < minGap) return;
+    try {
+      const links = document.querySelectorAll('a[href*="/app/"]');
+      if (links.length < 3) return; // 侧边栏折叠时忽略，避免空快照覆盖展开态
+      const items = Object.create(null);
+      let digestParts = [];
+      for (const a of links) {
+        const href = a.getAttribute('href') || '';
+        const m = href.match(/\/app\/([a-zA-Z0-9_-]{8,32})/);
+        if (!m) continue;
+        const convId = m[1].startsWith('c_') ? m[1] : 'c_' + m[1];
+        const badge = a.querySelector('remy-goal-status-badge');
+        let st = 'NONE';
+        if (badge) {
+          if (badge.querySelector('.in-progress, .spinning, mat-icon[fonticon="progress_activity"], [gemtooltip*="通话中"], [gemtooltip*="进行中"], [gemtooltip*="In progress"]')) {
+            st = 'IN_PROGRESS';
+          } else if (badge.querySelector('.needs-input, mat-icon[fonticon="flag"], [gemtooltip*="需要输入"], [gemtooltip*="Needs input"]')) {
+            st = 'NEEDS_INPUT';
+          } else if (badge.querySelector('.unread, [gemtooltip*="未读"], [gemtooltip*="Unread"]')) {
+            st = 'UNREAD_DONE';
+          } else {
+            st = 'TASK_ITEM';
+          }
+        }
+        items[convId] = st;
+        if (st !== 'NONE' && st !== 'TASK_ITEM') digestParts.push(convId + ':' + st);
+      }
+      const digest = digestParts.sort().join('|');
+      if (!force && digest === lastSidebarBroadcastDigest && now - lastSidebarBroadcastTs < 12000) return;
+      lastSidebarBroadcastTs = now;
+      lastSidebarBroadcastDigest = digest;
+      bc.postMessage({
+        type: 'sidebar-snapshot',
+        tabId,
+        fromVisible: !document.hidden,
+        ts: now,
+        items,
+      });
+    } catch {}
+  }
+
+  function detectTopBarPlanPill() {
+    try {
+      const pill = document.querySelector('top-bar-actions remy-plan-pill, remy-plan-pill');
+      if (!pill) return { state: 'NONE', text: '' };
+      const text = (pill.innerText || '').replace(/\s+/g, ' ').trim();
+      const m = text.match(/(\d+)\s*\/\s*(\d+)\s*(?:步|steps?)/i);
+      if (m) {
+        const cur = Number(m[1]);
+        const total = Number(m[2]);
+        if (total > 0 && cur < total) {
+          return { state: 'IN_PROGRESS', text, currentStep: cur, totalSteps: total };
+        }
+        return { state: 'DONE', text, currentStep: cur, totalSteps: total };
+      }
+      if (/^(完成|已完成|Done|Completed)$/i.test(text)) {
+        return { state: 'DONE', text };
+      }
+      return { state: 'IDLE', text };
+    } catch {
+      return { state: 'NONE', text: '' };
+    }
+  }
+
+  function extractPureAnswerFromResponse(lastRespEl) {
+    if (!lastRespEl) return '';
+    try {
+      const msgRoot =
+        lastRespEl.querySelector('model-response-content message-content') ||
+        lastRespEl.querySelector('message-content') ||
+        lastRespEl.querySelector('.markdown-main-panel') ||
+        lastRespEl;
+      const clone = msgRoot.cloneNode(true);
+      const noiseSelectors = [
+        'spark-thinking-steps',
+        'remy-confirmation-card-v2',
+        'remy-confirmation-card',
+        'mcp-consent-card',
+        'actuation-consent-card',
+        'agentic-confirmation-widget',
+        'action-card',
+        '.attachment-container.action-card',
+        'message-actions',
+        'response-footer',
+        'remy-goal-status-footer',
+        '.model-response-label-announcer',
+        'thinking-dots-animation',
+        'chat-loading-animation',
+      ].join(', ');
+      clone.querySelectorAll(noiseSelectors).forEach((n) => n.remove());
+      const raw = (clone.innerText || clone.textContent || '')
+        .replace(/(?:您确定要继续执行此操作吗[？?]?|Are you sure you want to continue\??|^Gemini\s*说\s*|^Gemini\s*said\s*)/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return raw;
+    } catch {
+      return '';
+    }
+  }
+
+  function inspectConversationContent() {
+    const chatContainer =
+      document.querySelector('infinite-scroller[data-test-id="chat-history-container"]') ||
+      document.querySelector('infinite-scroller.chat-history') ||
+      document;
+    const rawUserQueries = chatContainer.querySelectorAll('user-query');
+    const queries = rawUserQueries.length > 0 ? rawUserQueries : chatContainer.querySelectorAll('.user-query-container, [data-test-id*="user-query"]');
+    const responses = chatContainer.querySelectorAll('model-response');
+    const firstQueryText = queries.length > 0 ? (queries[0].innerText || '').replace(/\s+/g, ' ').trim() : '';
+    const lastQueryText = queries.length > 0 ? (queries[queries.length - 1].innerText || '').replace(/\s+/g, ' ').trim() : '';
+
+    let detectedIssue = state.notifyConfig.defaultIssueId || '';
+    for (const q of queries) {
+      const m = (q.innerText || '').match(ISSUE_KEY_RE);
+      if (m) {
+        detectedIssue = m[1].toUpperCase();
+        break;
+      }
+    }
+    if (!detectedIssue) {
+      const titleMatch = (document.title || '').match(ISSUE_KEY_RE);
+      if (titleMatch) detectedIssue = titleMatch[1].toUpperCase();
+    }
+
+    const sidebarBadgeState = getEffectiveSidebarBadgeState(location.pathname);
+    const planPill = detectTopBarPlanPill();
+    const hasPendingRequestNode = !!document.querySelector('pending-request, pending-response, .gpi-static-text-loader');
+
+    let lastRespText = '';
+    let pureAnswerText = '';
+    let hasCompletedFooter = false;
+    let hasGoalFooter = false;
+    let goalFooterText = '';
+    let hasDeliverableChip = false;
+    let thinkingIsActive = false;
+    let thinkingIsDone = true;
+    let thinkingHeaderText = '';
+    let hasAnimatedFooter = false;
+    let lastAriaBusy = false;
+    let confirmCardCount = 0;
+    let hasUnhydratedConfirmCard = false;
+    let lastRespIsConfirmOnly = false;
+    let hasPendingWidgetInsideLast = false;
+
+    if (responses.length > 0) {
+      const last = responses[responses.length - 1];
+      lastRespText = (last.innerText || '').replace(/\s+/g, ' ').trim();
+      pureAnswerText = extractPureAnswerFromResponse(last);
+
+      const goalFooterEl = last.querySelector(
+        'remy-goal-status-footer[data-test-id="remy-goal-status-footer"], remy-goal-status-footer .status-done, remy-goal-status-footer'
+      );
+      hasGoalFooter = !!goalFooterEl;
+      goalFooterText = goalFooterEl ? (goalFooterEl.innerText || '').replace(/\s+/g, ' ').trim() : '';
+
+      hasDeliverableChip = !!last.querySelector(
+        'immersive-entry-chip, inline-preview, web-preview, [data-test-id*="immersive"], [data-test-id*="canvas"]'
+      );
+
+      const ACTIVE_THINKING_TEXT_RE = /(?:正在深入思考|深入思考中|正在思考|思考中|正在推理|正在分析|Deep\s*Think(?:ing)?\s*(?:\.\.\.|…)?$|Thinking\s*(?:\.\.\.|…)|^Thinking$|Reasoning\s*(?:\.\.\.|…))/i;
+      const DONE_THINKING_TEXT_RE = /(?:思考完毕|思考完成|显示思路|隐藏思路|Show\s+thinking|Hide\s+thinking|Thought\s+for\s+)/i;
+
+      // 1) 遍历全部 spark-thinking-steps / .thinking-header（避免单条回复内前段 .done 遮蔽后段正在深入思考）
+      const allSparkHeaders = Array.from(last.querySelectorAll('spark-thinking-steps .thinking-header, .spark-thinking-container .thinking-header'));
+      const allSparkSteps = Array.from(last.querySelectorAll('spark-thinking-steps, .spark-thinking-container'));
+      let anySparkActive = false;
+      let latestHeaderText = '';
+
+      const hasCompleteFooterForThink = !!last.querySelector('.response-footer.complete');
+      for (const hdr of allSparkHeaders) {
+        const txt = ((hdr.getAttribute('aria-label') || '') + ' ' + (hdr.innerText || '')).replace(/\s+/g, ' ').trim();
+        if (txt) latestHeaderText = txt;
+        const markedDone = hdr.classList.contains('done') || DONE_THINKING_TEXT_RE.test(txt);
+        const saysActive = ACTIVE_THINKING_TEXT_RE.test(txt) && !DONE_THINKING_TEXT_RE.test(txt);
+        if (saysActive || (!markedDone && !hasCompleteFooterForThink && !hasGoalFooter && isElementVisible(hdr))) {
+          anySparkActive = true;
+          if (txt) thinkingHeaderText = txt;
+        }
+      }
+      if (!thinkingHeaderText && latestHeaderText) {
+        thinkingHeaderText = latestHeaderText;
+      }
+      // v1.9 移除无 .thinking-header 时将已折叠 <spark-thinking-steps> 误判为正在思考的兜底（实机确认工具确认后折叠态无 header 也不在思考）
+
+      const hasCompleteResponseFooterEarly = !!last.querySelector('.response-footer.complete');
+      // 2) 检查思考动画点与处理中容器（兼容 Task Mode 与普通 Chat Deep Think）
+      const hasVisibleThinkingDots = Array.from(last.querySelectorAll('.thinking-dots-animation, thinking-dots-animation')).some(
+        (el) => isElementVisible(el)
+      );
+      // v1.6 移除宽泛的 .processing-state-visible（思考完毕弹出确认卡时它仍残留，会导致等确认误显示 🧠）
+      const hasProcessingVisible = false;
+
+      // 3) 检查普通 Chat / Deep Think 的 <model-thoughts> 组件
+      let modelThoughtsActive = false;
+      const modelThoughtsEls = Array.from(last.querySelectorAll('model-thoughts, [data-test-id*="thought"]'));
+      for (const mt of modelThoughtsEls) {
+        const mtHeader = mt.querySelector('.thoughts-header-button, .thoughts-header, button, [role="button"]');
+        const mtText = ((mtHeader?.getAttribute('aria-label') || '') + ' ' + (mtHeader?.innerText || '')).replace(/\s+/g, ' ').trim();
+        const mtSpinner = mt.querySelector('mat-progress-spinner, mat-spinner, mat-progress-bar, .thinking-dots-animation, thinking-dots-animation, [aria-busy="true"]');
+        const mtMarkedDone = !!(mt.classList.contains('done') || (mtHeader && mtHeader.classList.contains('done')) || DONE_THINKING_TEXT_RE.test(mtText));
+        const mtSaysActive = ACTIVE_THINKING_TEXT_RE.test(mtText) && !DONE_THINKING_TEXT_RE.test(mtText);
+        if (mtSaysActive || (mtSpinner && isElementVisible(mtSpinner)) || (!mtMarkedDone && mtText && !DONE_THINKING_TEXT_RE.test(mtText) && /思考|think|reason/i.test(mtText))) {
+          modelThoughtsActive = true;
+          if (mtText) thinkingHeaderText = mtText;
+        }
+      }
+
+      if (allSparkSteps.length > 0 || modelThoughtsEls.length > 0 || hasVisibleThinkingDots || hasProcessingVisible) {
+        thinkingIsActive = anySparkActive || modelThoughtsActive || hasVisibleThinkingDots || hasProcessingVisible;
+        thinkingIsDone = !thinkingIsActive;
+      }
+
+      hasAnimatedFooter = !!last.querySelector('.response-footer.animated:not(.complete)');
+      const hasCompleteResponseFooter = !!last.querySelector('.response-footer.complete');
+
+      // 注意：.model-response-label-announcer[aria-busy="true"] 为屏幕阅读器节点 (0x0 尺寸)，不可用 isElementVisible 过滤
+      lastAriaBusy =
+        last.getAttribute('aria-busy') === 'true' ||
+        !!last.querySelector('.model-response-label-announcer[aria-busy="true"], .markdown-main-panel[aria-busy="true"], [aria-busy="true"]');
+
+      const confirmCards = last.querySelectorAll(
+        'remy-confirmation-card-v2, remy-confirmation-card, mcp-consent-card, actuation-consent-card, agentic-confirmation-widget'
+      );
+      confirmCardCount = confirmCards.length;
+
+      // 后台 Tab 未水合的确认卡空占位符 (.attachment-container.action-card.pending 且内部尚无 button)
+      const unhydratedActionCards = Array.from(
+        last.querySelectorAll('.attachment-container.action-card.pending, .attachment-container.action-card')
+      ).filter((el) => !el.querySelector('button'));
+      const confirmPromptParagraphs = Array.from(
+        last.querySelectorAll('p.pending, span.pending, .markdown-main-panel p')
+      ).filter((p) => /您确定要继续执行此操作吗|Are you sure you want to continue/i.test(p.innerText || ''));
+      const hasConfirmPromptPendingP =
+        (confirmCardCount === 0 && confirmPromptParagraphs.length > 0) ||
+        Array.from(last.querySelectorAll('p.pending, span.pending')).some((p) =>
+          /您确定要继续执行此操作吗|Are you sure you want to continue/i.test(p.innerText || '')
+        );
+      hasUnhydratedConfirmCard = unhydratedActionCards.length > 0 || hasConfirmPromptPendingP;
+
+      lastRespIsConfirmOnly = (confirmCardCount > 0 || hasUnhydratedConfirmCard) && pureAnswerText.length < 15 && !hasGoalFooter;
+
+      const pendingBtn = last.querySelector(
+        'remy-confirmation-card-v2 button:not([disabled]), remy-confirmation-card button:not([disabled]), mcp-consent-card button:not([disabled]), actuation-consent-card button:not([disabled]), agentic-confirmation-widget button:not([disabled])'
+      );
+      const activeSpinner =
+        !hasGoalFooter && !hasCompleteResponseFooter
+          ? last.querySelector('chat-loading-animation, mat-progress-bar, mat-spinner, mat-progress-spinner')
+          : null;
+      hasPendingWidgetInsideLast = !!(
+        pendingBtn ||
+        hasUnhydratedConfirmCard ||
+        thinkingIsActive ||
+        hasAnimatedFooter ||
+        lastAriaBusy ||
+        (activeSpinner && isElementVisible(activeSpinner) && (activeSpinner.children.length > 0 || (activeSpinner.shadowRoot && activeSpinner.shadowRoot.children.length > 0)))
+      );
+
+      hasCompletedFooter =
+        (hasCompleteResponseFooter || hasGoalFooter || !!last.querySelector('message-actions:not(.hide-action-bar)')) &&
+        !hasAnimatedFooter &&
+        !thinkingIsActive &&
+        !lastAriaBusy &&
+        !lastRespIsConfirmOnly &&
+        !hasUnhydratedConfirmCard;
+    }
+
+    const contentHash =
+      responses.length +
+      ':' +
+      pureAnswerText.length +
+      ':' +
+      lastRespText.length +
+      ':' +
+      confirmCardCount +
+      ':' +
+      (hasGoalFooter ? 'G1' : 'G0') +
+      ':' +
+      hashString(pureAnswerText.slice(0, 300) + '|' + lastRespText.slice(-400));
+
+    if (contentHash !== lastObservedContentHash) {
+      lastObservedContentHash = contentHash;
+      lastContentChangeTs = Date.now();
+    }
+
+    const preferredSnippet = pureAnswerText.length >= 10 ? pureAnswerText : lastRespText;
+
+    return {
+      queryCount: queries.length,
+      responseCount: responses.length,
+      firstQueryText: firstQueryText.slice(0, 140),
+      lastQueryText: lastQueryText.slice(0, 140),
+      lastRespSnippet: preferredSnippet.slice(0, 500),
+      lastRespLength: lastRespText.length,
+      pureAnswerSnippet: pureAnswerText.slice(0, 500),
+      pureAnswerLength: pureAnswerText.length,
+      contentHash,
+      hasCompletedFooter,
+      hasGoalFooter,
+      goalFooterText: goalFooterText.slice(0, 120),
+      hasDeliverableChip,
+      thinkingIsActive,
+      thinkingIsDone,
+      thinkingHeaderText: thinkingHeaderText.slice(0, 120),
+      hasAnimatedFooter,
+      lastAriaBusy,
+      confirmCardCount,
+      hasUnhydratedConfirmCard,
+      lastRespIsConfirmOnly,
+      hasPendingRequestNode,
+      sidebarBadgeState,
+      planPillState: planPill.state,
+      planPillText: planPill.text,
+      hasPendingWidgetInsideLast,
+      detectedIssue,
+      msSinceContentChange: Date.now() - lastContentChangeTs,
+    };
+  }
+
+  function isConversationHydrated() {
+    if (document.readyState !== 'complete') return false;
+    return document.querySelectorAll('model-response, user-query, infinite-scroller[data-test-id="chat-history-container"]').length > 0;
+  }
+
+  function isSidebarWaitingForToolConfirm(snap) {
+    if (!snap || snap.sidebarBadgeState !== 'NEEDS_INPUT') return false;
+    if (snap.hasGoalFooter) return false;
+    // v1.9 若本地 DOM 明确正在深入思考且无待确认/未水合卡片，说明已点过确认进入思考，忽略后台未及时重绘的陈旧 NEEDS_INPUT 侧栏标记
+    if (snap.thinkingIsActive && !snap.hasUnhydratedConfirmCard && !snap.lastRespIsConfirmOnly && findConfirmButtons().length === 0) {
+      return false;
+    }
+    return !!(
+      snap.hasUnhydratedConfirmCard ||
+      snap.lastRespIsConfirmOnly ||
+      snap.hasPendingRequestNode ||
+      snap.hasAnimatedFooter ||
+      snap.pureAnswerLength < 20
+    );
+  }
+
+  function detectRunningSignals(precomputedSnap = null) {
+    const snap = precomputedSnap || inspectConversationContent();
+    const signals = [];
+
+    const stopBtns = document.querySelectorAll(
+      'button[aria-label="停止回答"], button[aria-label="停止生成"], button[aria-label="Stop response"], button[aria-label="Stop generating"], button.stop, input-area-v2 button[jslog^="188689;"]'
+    );
+    for (const b of stopBtns) {
+      if (!b.disabled && b.getAttribute('aria-disabled') !== 'true' && isElementVisible(b)) {
+        signals.push('stop-button');
+        break;
+      }
+    }
+
+    if (snap.hasPendingRequestNode) {
+      signals.push('pending-request');
+    }
+
+    if (snap.queryCount > 0 && snap.responseCount === 0) {
+      signals.push('awaiting-first-response');
+    } else if (snap.queryCount > snap.responseCount) {
+      signals.push('awaiting-next-response');
+    }
+
+    if (snap.lastAriaBusy) {
+      signals.push('aria-busy');
+    }
+
+    if (snap.thinkingIsActive) {
+      signals.push('thinking-active');
+    }
+
+    if (snap.hasAnimatedFooter) {
+      signals.push('response-footer-animated');
+    }
+
+    if (!snap.hasGoalFooter) {
+      const responses = document.querySelectorAll('model-response');
+      const lastResp = responses.length > 0 ? responses[responses.length - 1] : null;
+      if (lastResp && !lastResp.querySelector('.response-footer.complete')) {
+        const animEls = lastResp.querySelectorAll(
+          'chat-loading-animation, mat-progress-bar, mat-spinner, mat-progress-spinner'
+        );
+        for (const el of animEls) {
+          if (isElementVisible(el) && (el.children.length > 0 || (el.shadowRoot && el.shadowRoot.children.length > 0))) {
+            signals.push(el.tagName.toLowerCase());
+            break;
+          }
+        }
+      }
+    }
+
+    if (snap.hasUnhydratedConfirmCard) {
+      signals.push('unhydrated-confirm-card');
+    }
+
+    if (snap.sidebarBadgeState === 'IN_PROGRESS') {
+      signals.push('sidebar-in-progress');
+    } else if (isSidebarWaitingForToolConfirm(snap)) {
+      signals.push('sidebar-needs-input');
+    }
+
+    if (snap.planPillState === 'IN_PROGRESS') {
+      signals.push('remy-plan-incomplete');
+    }
+
+    if (
+      snap.lastRespIsConfirmOnly &&
+      (Date.now() - lastClickTs < 180000 ||
+        snap.sidebarBadgeState === 'IN_PROGRESS' ||
+        isSidebarWaitingForToolConfirm(snap) ||
+        snap.planPillState === 'IN_PROGRESS')
+    ) {
+      signals.push('intermediate-confirm-turn');
+    }
+
+    if (findConfirmButtons().length > 0) {
+      signals.push('pending-confirm');
+    }
+
+    return signals;
+  }
+
+  function isTrulyCompletedResponse(snap, signals) {
+    if (!snap || snap.responseCount === 0) return false;
+    if (signals && signals.length > 0) return false;
+    if (snap.hasPendingRequestNode) return false;
+    if (snap.thinkingIsActive || !snap.thinkingIsDone) return false;
+    if (snap.hasAnimatedFooter || snap.lastAriaBusy) return false;
+    if (snap.hasUnhydratedConfirmCard || snap.lastRespIsConfirmOnly) return false;
+    if (snap.hasPendingWidgetInsideLast) return false;
+    if (snap.sidebarBadgeState === 'IN_PROGRESS' || isSidebarWaitingForToolConfirm(snap)) return false;
+    if (snap.planPillState === 'IN_PROGRESS') return false;
+    // 必须具备实质性的最终回复正文 (>= 20 字纯正文) 或已生成的交付物卡片 (Canvas / 文件卡片) 或显式任务完成底栏
+    if (snap.pureAnswerLength < 20 && !snap.hasDeliverableChip && !snap.hasGoalFooter) return false;
+    if (!snap.hasCompletedFooter && !snap.hasGoalFooter) return false;
+    // 若最后一条 model-response 内部带有确认卡片，除非同时出现 remy-goal-status-footer 或大段最终总结正文 (>= 120 字)，否则绝不当成最终完成
+    if (snap.confirmCardCount > 0 && !snap.hasGoalFooter && snap.pureAnswerLength < 120) return false;
+    return true;
+  }
+
+  function hasUnsentUserDraft() {
+    const editors = document.querySelectorAll('rich-textarea .ql-editor, .text-input-field [contenteditable="true"], textarea');
+    for (const ed of editors) {
+      if (!isElementVisible(ed)) continue;
+      const txt = (ed.tagName === 'TEXTAREA' ? ed.value : ed.textContent || '').replace(/\u200b/g, '').trim();
+      if (txt.length > 0) return true;
+    }
+    return false;
+  }
+
+  // ==================== 4. 低噪幂等通知与事件队列模块 ====================
+
+  function hasDigestBeenNotified(pathname, digest) {
+    try {
+      return localStorage.getItem(NOTIFIED_DIGEST_PREFIX + pathname) === digest;
+    } catch {
+      return false;
+    }
+  }
+
+  function markDigestNotified(pathname, digest) {
+    try {
+      localStorage.setItem(NOTIFIED_DIGEST_PREFIX + pathname, digest);
+    } catch {}
+  }
+
+  function updateGlobalTabRegistry(statusLabel, snap) {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_TAB_REGISTRY);
+      const reg = raw ? JSON.parse(raw) : {};
+      const hexId = ((watchState.pathname.split('/app/')[1] || '').split(/[/?#]/)[0]).trim();
+      const convId = hexId ? (hexId.startsWith('c_') ? hexId : 'c_' + hexId) : null;
+      const sidebarMap = scanSidebarTaskList();
+      const sidebarTitle = (convId && sidebarMap[convId]?.title) || '';
+      reg[watchState.pathname] = {
+        tabId,
+        convId,
+        pathname: watchState.pathname,
+        url: location.href,
+        title: sidebarTitle || (snap.firstQueryText || stripTabPrefix(document.title) || '').slice(0, 80),
+        issueId: snap.detectedIssue || null,
+        status: statusLabel,
+        conversationMode: defaultsState.currentConversationMode,
+        effortText: defaultsState.detectedEffortText,
+        thinkingHeaderText: snap.thinkingHeaderText || '',
+        planPillState: snap.planPillState || 'NONE',
+        planPillText: snap.planPillText || '',
+        sidebarBadgeState: snap.sidebarBadgeState || 'NONE',
+        firstQueryText: snap.firstQueryText || '',
+        lastQueryText: snap.lastQueryText || '',
+        step: watchState.step,
+        refreshCount: watchState.refreshCount,
+        clickedCount: watchState.totalClickedInRun,
+        lastRespLength: snap.lastRespLength,
+        pureAnswerLength: snap.pureAnswerLength,
+        lastRespSnippet: (snap.lastRespSnippet || '').slice(0, 500),
+        contentHash: snap.contentHash,
+        updatedAt: new Date().toISOString(),
+      };
+      const cutoff = Date.now() - 86400000;
+      for (const k of Object.keys(reg)) {
+        const t = Date.parse(reg[k]?.updatedAt || '');
+        if (!t || t < cutoff) delete reg[k];
+      }
+      localStorage.setItem(STORAGE_KEY_TAB_REGISTRY, JSON.stringify(reg));
+    } catch {}
+  }
+
+  function pushCompletionOrBlockEvent(eventObj) {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_EVENT_QUEUE);
+      const q = Array.isArray(raw ? JSON.parse(raw) : null) ? JSON.parse(raw) : [];
+      q.push(eventObj);
+      while (q.length > 50) q.shift();
+      localStorage.setItem(STORAGE_KEY_EVENT_QUEUE, JSON.stringify(q));
+    } catch {}
+  }
+
+  function emitLowNoiseNotification(kind, snap, extraReason = '') {
+    const digest = kind + '|' + snap.responseCount + '|' + snap.contentHash + '|' + extraReason;
+    if (hasDigestBeenNotified(watchState.pathname, digest)) {
+      return;
+    }
+    markDigestNotified(watchState.pathname, digest);
+
+    const issueTag = snap.detectedIssue ? '[' + snap.detectedIssue + '] ' : '';
+    const title =
+      kind === 'COMPLETED'
+        ? issueTag + 'Gemini 任务已完成'
+        : kind === 'NEEDS_HUMAN'
+          ? issueTag + 'Gemini 任务需人工接管'
+          : issueTag + 'Gemini 任务疑似长程卡死';
+
+    const summaryBody =
+      kind === 'COMPLETED'
+        ? '自动确认 ' +
+          watchState.totalClickedInRun +
+          ' 次 · 刷新 ' +
+          watchState.refreshCount +
+          ' 次 · ' +
+          (snap.lastRespSnippet || '(无文本)').slice(0, 120)
+        : '原因：' + extraReason + ' · 已刷新 ' + watchState.refreshCount + ' 次 (' + location.pathname + ')';
+
+    const evRecord = {
+      id: 'ev_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+      kind,
+      title,
+      extraReason,
+      pathname: watchState.pathname,
+      url: location.href,
+      issueId: snap.detectedIssue || null,
+      clickedCount: watchState.totalClickedInRun,
+      refreshCount: watchState.refreshCount,
+      lastRespLength: snap.lastRespLength,
+        pureAnswerLength: snap.pureAnswerLength,
+      lastRespSnippet: (snap.lastRespSnippet || '').slice(0, 500),
+      digest,
+      at: new Date().toISOString(),
+      reportedExternal: false,
+    };
+
+    watchState.lastEvent = evRecord;
+    pushCompletionOrBlockEvent(evRecord);
+    console.log('[Gemini Auto-Confirm v1.2] EVENT:', kind, title, summaryBody);
+
+    const shouldDesktop =
+      (kind === 'COMPLETED' && state.notifyConfig.desktopNotifyOnComplete) ||
+      (kind !== 'COMPLETED' && state.notifyConfig.desktopNotifyOnBlock);
+
+    if (shouldDesktop && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      try {
+        new Notification(title, { body: summaryBody, tag: 'gemini_v09_' + watchState.pathname });
+      } catch {}
+    }
+  }
+
+  // ==================== 5. 刷新后滚动到最新位置模块 ====================
+
+  function findChatScroller() {
+    const direct =
+      document.querySelector('infinite-scroller[data-test-id="chat-history-container"]') ||
+      document.querySelector('infinite-scroller.chat-history') ||
+      document.querySelector('[data-test-id="chat-history-container"]');
+    if (direct && direct.isConnected) return direct;
+
+    let best = null;
+    let bestScore = 0;
+    const candidates = document.querySelectorAll('infinite-scroller, main [class*="scroll"], chat-window *');
+    for (const el of candidates) {
+      if (!el.isConnected) continue;
+      const st = getComputedStyle(el);
+      if (st.overflowY !== 'auto' && st.overflowY !== 'scroll' && st.overflowY !== 'overlay') continue;
+      if (el.scrollHeight <= el.clientHeight + 50 || el.clientHeight < 150) continue;
+      const score = el.scrollHeight * el.clientHeight;
+      if (score > bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    return best;
+  }
+
+  let scrollLoopTimer = null;
+  let scrollUserCancelled = false;
+  let userPausedAutoFollow = false;
+  let lastAutoFollowScrollTs = 0;
+
+  function getScrollerDistanceFromBottom(scroller = null) {
+    const sc = scroller || findChatScroller();
+    if (!sc) return -1;
+    return Math.max(0, Math.round(sc.scrollHeight - sc.scrollTop - sc.clientHeight));
+  }
+
+  function maybeAutoFollowLatest(reason = 'content-update', force = false) {
+    if (!watchState.isConversationPage) return false;
+    if (reason !== 'manual') {
+      if (!state.autoFollowBottom) return false;
+      if (!watchState.active || watchState.statusLabel !== 'RUNNING') return false;
+    }
+    const now = Date.now();
+    if (!force && now - lastAutoFollowScrollTs < 800) return false;
+    const sc = findChatScroller();
+    if (!sc) return false;
+    const dist = getScrollerDistanceFromBottom(sc);
+    if (dist <= 24 && !force) return false;
+
+    if (document.hidden) {
+      lastAutoFollowScrollTs = now;
+      performScrollOnce();
+      watchState.deferredScrollUntilVisible = true;
+      return true;
+    }
+
+    // 前台：仅在 force（如切回 Tab 补齐后台更新或点「到最新」）或用户未上滚且距离底部较近时跟随，绝不抢用户阅读滚动
+    if (force || (!userPausedAutoFollow && dist <= 260)) {
+      lastAutoFollowScrollTs = now;
+      performScrollOnce();
+      return true;
+    }
+    return false;
+  }
+
+  function onGlobalWheelForAutoFollow(e) {
+    if (document.hidden) return;
+    if (e && typeof e.deltaY === 'number') {
+      if (e.deltaY < -8) {
+        userPausedAutoFollow = true;
+      } else if (e.deltaY > 8) {
+        const dist = getScrollerDistanceFromBottom();
+        if (dist >= 0 && dist <= 80) {
+          userPausedAutoFollow = false;
+        }
+      }
+    }
+  }
+  window.addEventListener('wheel', onGlobalWheelForAutoFollow, { capture: true, passive: true });
+
+  function performScrollOnce() {
+    const scroller = findChatScroller();
+    if (!scroller) return { found: false, atBottom: false, scrollHeight: 0, scrollTop: 0 };
+
+    const targetTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    if (scroller.scrollTop < targetTop - 2) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+
+    if (scroller.scrollHeight > scroller.clientHeight + 20 && scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 40) {
+      const responses = document.querySelectorAll('model-response, user-query');
+      const last = responses[responses.length - 1];
+      if (last && typeof last.scrollIntoView === 'function') {
+        try {
+          last.scrollIntoView({ block: 'end', behavior: 'instant' });
+        } catch {}
+      }
+    }
+
+    const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 24;
+    if (atBottom) {
+      watchState.lastScrollAt = new Date().toISOString();
+    }
+    return {
+      found: true,
+      atBottom,
+      scrollHeight: scroller.scrollHeight,
+      clientHeight: scroller.clientHeight,
+      scrollTop: Math.round(scroller.scrollTop),
+    };
+  }
+
+  let activeScrollCleanup = null;
+
+  function stopScrollLoop(clearPending = true) {
+    if (scrollLoopTimer) {
+      clearInterval(scrollLoopTimer);
+      scrollLoopTimer = null;
+    }
+    if (typeof activeScrollCleanup === 'function') {
+      const fn = activeScrollCleanup;
+      activeScrollCleanup = null;
+      try { fn(); } catch {}
+    }
+    if (clearPending) {
+      watchState.scrollPending = false;
+      watchState.deferredScrollUntilVisible = false;
+      saveWatchSession(watchState.pathname, watchState);
+    }
+  }
+
+  function startPostRefreshScroll() {
+    stopScrollLoop(false);
+    scrollUserCancelled = false;
+
+    if (document.hidden) {
+      performScrollOnce();
+      watchState.scrollPending = true;
+      watchState.deferredScrollUntilVisible = true;
+      saveWatchSession(watchState.pathname, watchState);
+      return;
+    }
+
+    watchState.deferredScrollUntilVisible = false;
+    saveWatchSession(watchState.pathname, watchState);
+
+    const startedAt = Date.now();
+    let lastHeight = 0;
+    let stableSince = 0;
+
+    const onUserScrollIntent = () => {
+      scrollUserCancelled = true;
+      stopScrollLoop(true);
+      cleanupListeners();
+    };
+    const cleanupListeners = () => {
+      window.removeEventListener('wheel', onUserScrollIntent, true);
+      window.removeEventListener('touchmove', onUserScrollIntent, true);
+      if (activeScrollCleanup === cleanupListeners) activeScrollCleanup = null;
+    };
+    activeScrollCleanup = cleanupListeners;
+    window.addEventListener('wheel', onUserScrollIntent, { capture: true, passive: true });
+    window.addEventListener('touchmove', onUserScrollIntent, { capture: true, passive: true });
+
+    const tick = () => {
+      if (scrollUserCancelled) {
+        cleanupListeners();
+        return;
+      }
+      if (document.hidden) {
+        stopScrollLoop(false);
+        watchState.scrollPending = true;
+        watchState.deferredScrollUntilVisible = true;
+        saveWatchSession(watchState.pathname, watchState);
+        cleanupListeners();
+        return;
+      }
+
+      const res = performScrollOnce();
+      const now = Date.now();
+      const hasContent = res.scrollHeight > res.clientHeight + 20 || document.querySelectorAll('model-response').length > 0;
+
+      if (res.found && res.scrollHeight > 0 && hasContent) {
+        if (res.scrollHeight !== lastHeight) {
+          lastHeight = res.scrollHeight;
+          stableSince = now;
+        } else if (res.atBottom && stableSince > 0 && now - stableSince >= SCROLL_STABLE_MS) {
+          stopScrollLoop(true);
+          cleanupListeners();
+          return;
+        }
+      }
+
+      if (now - startedAt >= SCROLL_MAX_MS) {
+        stopScrollLoop(true);
+        cleanupListeners();
+      }
+    };
+
+    tick();
+    scrollLoopTimer = setInterval(tick, 350);
+  }
+
+  // ==================== 6. 页面右下角极简无抖动状态角标 (Trusted Types 安全) ====================
+
+  // ==================== 6.2 页面内 Agent Traces 实时耗时与时间线 (v1.5, 兼容后台节流/睡眠冻结/自动刷新续计) ====================
+  const TRACE_MAX_EVENTS = 25;
+  let wakeReloadGraceUntilTs = 0;
+
+  function formatDurationCompact(ms) {
+    const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    const pad = (n) => (n < 10 ? '0' + n : String(n));
+    if (h > 0) return h + ':' + pad(m) + ':' + pad(s);
+    return pad(m) + ':' + pad(s);
+  }
+
+  function formatShortTime(ts) {
+    try {
+      const d = new Date(ts);
+      const pad = (n) => (n < 10 ? '0' + n : String(n));
+      return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    } catch {
+      return '--:--:--';
+    }
+  }
+
+  function loadTraceSession(pathname = location.pathname) {
+    try {
+      const raw = sessionStorage.getItem(SESSION_TRACE_PREFIX + pathname);
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (p && typeof p === 'object') {
+          return {
+            pathname,
+            phaseKey: p.phaseKey || 'IDLE',
+            phaseStartedAt: Number(p.phaseStartedAt) || Date.now(),
+            lastTickAt: Number(p.lastTickAt) || Date.now(),
+            thinkingMs: Math.max(0, Number(p.thinkingMs) || 0),
+            runningMs: Math.max(0, Number(p.runningMs) || 0),
+            waitingHumanMs: Math.max(0, Number(p.waitingHumanMs) || 0),
+            sleepGapMs: Math.max(0, Number(p.sleepGapMs) || 0),
+            wakeCount: Math.max(0, Number(p.wakeCount) || 0),
+            events: Array.isArray(p.events) ? p.events.slice(-TRACE_MAX_EVENTS) : [],
+          };
+        }
+      }
+    } catch {}
+    const now = Date.now();
+    return {
+      pathname,
+      phaseKey: 'IDLE',
+      phaseStartedAt: now,
+      lastTickAt: now,
+      thinkingMs: 0,
+      runningMs: 0,
+      waitingHumanMs: 0,
+      sleepGapMs: 0,
+      wakeCount: 0,
+      events: [],
+    };
+  }
+
+  let traceState = loadTraceSession(location.pathname);
+
+  function saveTraceSession() {
+    try {
+      sessionStorage.setItem(SESSION_TRACE_PREFIX + traceState.pathname, JSON.stringify(traceState));
+    } catch {}
+  }
+
+  function switchTraceSession(newPath) {
+    if (traceState.pathname === newPath) return;
+    saveTraceSession();
+    traceState = loadTraceSession(newPath);
+  }
+
+  function recordTraceEvent(kind, label, detail = '') {
+    const now = Date.now();
+    const lastEv = traceState.events[traceState.events.length - 1];
+    if (lastEv && lastEv.kind === kind && lastEv.label === label && lastEv.detail === detail && now - lastEv.ts < 3000) {
+      return;
+    }
+    traceState.events.push({ ts: now, kind, label, detail: String(detail || '').slice(0, 90) });
+    if (traceState.events.length > TRACE_MAX_EVENTS) {
+      traceState.events = traceState.events.slice(-TRACE_MAX_EVENTS);
+    }
+    saveTraceSession();
+  }
+
+  function accumulateTraceDurations(nextPhaseKey, nowOverride = null) {
+    const now = typeof nowOverride === 'number' ? nowOverride : Date.now();
+    const rawDelta = Math.max(0, now - (traceState.lastTickAt || now));
+    traceState.lastTickAt = now;
+
+    // 区分「后台 Tab 节流 (<= 5m)」与「系统睡眠/标签页深度冻结 (> 5m)」：
+    // 后台正常节流完整计入真实耗时（不丢秒）；睡眠/冻结空洞单独记入 sleepGapMs 且加 8s 网络恢复缓冲，不污染思考耗时也不在断网瞬间误刷白页
+    if (rawDelta > SLEEP_GAP_THRESHOLD_MS) {
+      traceState.sleepGapMs += rawDelta;
+      traceState.wakeCount += 1;
+      if (typeof stepRecoveryState !== 'undefined' && stepRecoveryState) {
+        stepRecoveryState.lastProgressAt = Math.min(now, (stepRecoveryState.lastProgressAt || now) + rawDelta);
+        saveStepRecoverySession();
+      }
+      wakeReloadGraceUntilTs = Math.max(wakeReloadGraceUntilTs, now + WAKE_RELOAD_GRACE_MS);
+      recordTraceEvent('sleep-wake', '💤 睡眠/冻结唤醒', '间隔 ' + formatDurationCompact(rawDelta) + ' (已保护防误刷)');
+    } else if (rawDelta > 0) {
+      if (traceState.phaseKey === 'THINKING') {
+        traceState.thinkingMs += rawDelta;
+        traceState.runningMs += rawDelta;
+      } else if (traceState.phaseKey === 'RUNNING') {
+        traceState.runningMs += rawDelta;
+      } else if (traceState.phaseKey === 'NEEDS_HUMAN') {
+        traceState.waitingHumanMs += rawDelta;
+      }
+    }
+
+    if (nextPhaseKey && nextPhaseKey !== traceState.phaseKey) {
+      const prevKey = traceState.phaseKey;
+      const prevDur = Math.max(0, now - (traceState.phaseStartedAt || now));
+      const PHASE_LABELS = {
+        THINKING: '🧠 深入思考',
+        RUNNING: '🟢 运行/输出',
+        NEEDS_HUMAN: '🔴 需人工接管',
+        STALLED: '🟠 疑似卡死',
+        COMPLETED: '✅ 已完成',
+        PAUSED: '⏸️ 已暂停',
+        IDLE: '⚪ 空闲待命',
+      };
+      if (prevKey !== 'IDLE' && prevDur >= 2000) {
+        recordTraceEvent('phase-end', (PHASE_LABELS[prevKey] || prevKey) + ' 阶段结束', '持续 ' + formatDurationCompact(prevDur));
+      }
+      traceState.phaseKey = nextPhaseKey;
+      traceState.phaseStartedAt = now;
+      if (nextPhaseKey !== 'IDLE') {
+        recordTraceEvent('phase-start', '进入 ' + (PHASE_LABELS[nextPhaseKey] || nextPhaseKey), document.hidden ? '后台' : '前台');
+      }
+      saveTraceSession();
+    }
+  }
+
+  function computeTraceStatsSnapshot() {
+    const now = Date.now();
+    const phaseKey = getEffectiveTabStatusKey();
+    accumulateTraceDurations(phaseKey, now);
+    const runStartTs = watchState.runStartedAt ? Date.parse(watchState.runStartedAt) || 0 : 0;
+    const isUsingWallClock = runStartTs > 0 && (watchState.active || watchState.statusLabel === 'RUNNING' || watchState.statusLabel === 'NEEDS_HUMAN');
+    const accumulatedActiveMs = Math.max(traceState.runningMs + traceState.waitingHumanMs, traceState.thinkingMs);
+    const rawWallElapsed = isUsingWallClock ? Math.max(0, now - runStartTs) : accumulatedActiveMs;
+    const wallMinusSleep = Math.max(0, rawWallElapsed - traceState.sleepGapMs);
+    // v1.9 若跨天/多轮续跑导致 wallMinusSleep 远超真实累计活跃耗时 (>2x 且差值 >10min)，回落到真实累计活跃耗时，防止出现 14:41:10 假耗时
+    const activeElapsedMs =
+      isUsingWallClock && accumulatedActiveMs > 0 && wallMinusSleep > accumulatedActiveMs * 2 + 600000
+        ? accumulatedActiveMs
+        : (isUsingWallClock ? wallMinusSleep : accumulatedActiveMs);
+    const phaseElapsedMs = Math.max(0, now - (traceState.phaseStartedAt || now));
+    const quietMs = Math.max(0, now - (lastContentChangeTs || pageBootAt));
+    const nextRefreshRemainSec = nextRefreshTs > now ? Math.ceil((nextRefreshTs - now) / 1000) : null;
+    const thinkingPct = activeElapsedMs > 0 ? Math.min(100, Math.round((traceState.thinkingMs / activeElapsedMs) * 100)) : 0;
+    return {
+      phaseKey,
+      statusLabel: watchState.statusLabel,
+      visibility: document.hidden ? 'background' : 'foreground',
+      totalElapsedMs: activeElapsedMs,
+      totalElapsedText: formatDurationCompact(activeElapsedMs),
+      wallElapsedMs: rawWallElapsed,
+      phaseElapsedMs,
+      phaseElapsedText: formatDurationCompact(phaseElapsedMs),
+      thinkingMs: traceState.thinkingMs,
+      thinkingText: formatDurationCompact(traceState.thinkingMs),
+      thinkingPct,
+      runningMs: traceState.runningMs,
+      waitingHumanMs: traceState.waitingHumanMs,
+      sleepGapMs: traceState.sleepGapMs,
+      sleepGapText: formatDurationCompact(traceState.sleepGapMs),
+      wakeCount: traceState.wakeCount,
+      wakeGraceRemainSec: wakeReloadGraceUntilTs > now ? Math.ceil((wakeReloadGraceUntilTs - now) / 1000) : 0,
+      quietMs,
+      quietText: formatDurationCompact(quietMs),
+      nextRefreshRemainSec,
+      clickedCount: watchState.totalClickedInRun || 0,
+      refreshCount: watchState.refreshCount || 0,
+      signals: Array.isArray(watchState.runningSignals) ? [...watchState.runningSignals] : [],
+      events: traceState.events.slice().reverse(),
+    };
+  }
+
+  let badgeRoot = null;
+  let badgeTextNode = null;
+  let badgeTraceBtn = null;
+  let tracePanelRoot = null;
+  let traceHeaderStatusNode = null;
+  let traceHeaderElapsedNode = null;
+  let traceKpiElapsedVal = null;
+  let traceKpiElapsedSub = null;
+  let traceKpiThinkVal = null;
+  let traceKpiThinkSub = null;
+  let traceKpiQuietVal = null;
+  let traceKpiQuietSub = null;
+  let traceKpiActVal = null;
+  let traceKpiActSub = null;
+  let traceSignalsBox = null;
+  let traceEventsBox = null;
+  let traceTickIntervalId = null;
+
+  function makeKpiCard(titleText) {
+    const card = document.createElement('div');
+    Object.assign(card.style, {
+      backgroundColor: 'rgba(255, 255, 255, 0.05)',
+      border: '1px solid rgba(255, 255, 255, 0.08)',
+      borderRadius: '8px',
+      padding: '7px 9px',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '2px',
+    });
+    const title = document.createElement('div');
+    title.textContent = titleText;
+    Object.assign(title.style, { fontSize: '10px', color: '#9aa0a6', letterSpacing: '0.2px' });
+    const val = document.createElement('div');
+    val.textContent = '00:00';
+    Object.assign(val.style, { fontSize: '14px', fontWeight: '600', color: '#f1f3f4', fontVariantNumeric: 'tabular-nums' });
+    const sub = document.createElement('div');
+    sub.textContent = '-';
+    Object.assign(sub.style, { fontSize: '10px', color: '#bdc1c6', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' });
+    card.appendChild(title);
+    card.appendChild(val);
+    card.appendChild(sub);
+    return { card, val, sub };
+  }
+
+  function ensureTracePanel() {
+    if (!state.badgeVisible || !state.tracePanelOpen || !document.body) {
+      if (tracePanelRoot && tracePanelRoot.isConnected) tracePanelRoot.style.display = 'none';
+      return;
+    }
+    if (!tracePanelRoot) {
+      const existing = document.getElementById('gemini-auto-confirm-trace-panel-v15');
+      if (existing) existing.remove();
+    }
+    if (tracePanelRoot && tracePanelRoot.isConnected) {
+      tracePanelRoot.style.display = 'flex';
+      return;
+    }
+
+    tracePanelRoot = document.createElement('div');
+    tracePanelRoot.id = 'gemini-auto-confirm-trace-panel-v15';
+    Object.assign(tracePanelRoot.style, {
+      position: 'fixed',
+      right: '14px',
+      bottom: '50px',
+      width: '332px',
+      maxHeight: '390px',
+      zIndex: '2147483640',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '8px',
+      padding: '10px 12px',
+      borderRadius: '12px',
+      backgroundColor: 'rgba(20, 21, 26, 0.94)',
+      color: '#e8eaed',
+      border: '1px solid rgba(255, 255, 255, 0.12)',
+      boxShadow: '0 8px 28px rgba(0,0,0,0.42)',
+      backdropFilter: 'blur(10px)',
+      fontFamily: "'Google Sans', system-ui, -apple-system, sans-serif",
+      fontSize: '12px',
+      lineHeight: '1.35',
+    });
+
+    const header = document.createElement('div');
+    Object.assign(header.style, { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' });
+    const leftH = document.createElement('div');
+    Object.assign(leftH.style, { display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '600', fontSize: '12px' });
+    traceHeaderStatusNode = document.createElement('span');
+    traceHeaderStatusNode.textContent = 'Agent Traces';
+    leftH.appendChild(traceHeaderStatusNode);
+
+    const rightH = document.createElement('div');
+    Object.assign(rightH.style, { display: 'flex', alignItems: 'center', gap: '6px' });
+    traceHeaderElapsedNode = document.createElement('span');
+    Object.assign(traceHeaderElapsedNode.style, { fontSize: '11px', color: '#a8c7fa', fontVariantNumeric: 'tabular-nums' });
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.textContent = '清空';
+    Object.assign(resetBtn.style, {
+      border: '1px solid rgba(255,255,255,0.16)',
+      background: 'rgba(255,255,255,0.06)',
+      color: '#cbd5e1',
+      borderRadius: '6px',
+      padding: '1px 6px',
+      fontSize: '10px',
+      cursor: 'pointer',
+    });
+    resetBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const now = Date.now();
+      traceState.thinkingMs = 0;
+      traceState.runningMs = 0;
+      traceState.waitingHumanMs = 0;
+      traceState.sleepGapMs = 0;
+      traceState.wakeCount = 0;
+      traceState.phaseStartedAt = now;
+      traceState.lastTickAt = now;
+      traceState.events = [];
+      saveTraceSession();
+      renderTracePanel();
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '✕';
+    Object.assign(closeBtn.style, {
+      border: 'none',
+      background: 'transparent',
+      color: '#9aa0a6',
+      fontSize: '12px',
+      cursor: 'pointer',
+      padding: '0 2px',
+    });
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.setTracePanelOpen(false);
+    });
+
+    rightH.appendChild(traceHeaderElapsedNode);
+    rightH.appendChild(resetBtn);
+    rightH.appendChild(closeBtn);
+    header.appendChild(leftH);
+    header.appendChild(rightH);
+    tracePanelRoot.appendChild(header);
+
+    const quickBar = document.createElement('div');
+    Object.assign(quickBar.style, {
+      display: 'flex',
+      flexWrap: 'wrap',
+      gap: '5px',
+    });
+    const makeQuickBtn = (getLabel, getActive, onClick) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      Object.assign(b.style, {
+        border: '1px solid rgba(255,255,255,0.16)',
+        borderRadius: '999px',
+        padding: '2px 8px',
+        fontSize: '10px',
+        cursor: 'pointer',
+        color: '#e8eaed',
+        backgroundColor: 'rgba(255,255,255,0.06)',
+        transition: 'background-color 0.15s ease',
+      });
+      b.__sync = () => {
+        b.textContent = getLabel();
+        const active = getActive();
+        if (active === true) {
+          b.style.backgroundColor = 'rgba(34, 197, 94, 0.22)';
+          b.style.borderColor = 'rgba(34, 197, 94, 0.45)';
+          b.style.color = '#dcfce7';
+        } else if (active === false) {
+          b.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
+          b.style.borderColor = 'rgba(255, 255, 255, 0.14)';
+          b.style.color = '#9aa0a6';
+        } else {
+          b.style.backgroundColor = 'rgba(59, 130, 246, 0.2)';
+          b.style.borderColor = 'rgba(96, 165, 250, 0.4)';
+          b.style.color = '#dbeafe';
+        }
+      };
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onClick();
+        b.__sync();
+        renderBadgeText();
+      });
+      b.__sync();
+      quickBar.appendChild(b);
+      return b;
+    };
+    tracePanelRoot.__quickBtns = [
+      makeQuickBtn(() => (state.enabled ? '⚡ 自动确认: 开' : '⏸ 自动确认: 关'), () => state.enabled, () => state.setEnabled(!state.enabled)),
+      makeQuickBtn(() => (state.defaultTaskMode ? 'Task: 开' : 'Task: 关'), () => state.defaultTaskMode, () => state.setDefaultTaskMode(!state.defaultTaskMode)),
+      makeQuickBtn(() => (state.defaultNeonModel ? 'Neon: 开' : 'Neon: 关'), () => state.defaultNeonModel, () => state.setDefaultNeonModel(!state.defaultNeonModel)),
+      makeQuickBtn(() => (state.autoFollowBottom ? '⬇ 运行中跟底: 开' : '⬇ 运行中跟底: 关'), () => state.autoFollowBottom, () => state.setAutoFollowBottom(!state.autoFollowBottom)),
+      makeQuickBtn(() => '⬇ 到最新', () => null, () => state.scrollToLatestNow()),
+      makeQuickBtn(() => '🔄 刷新', () => null, () => { location.reload(); }),
+    ];
+    tracePanelRoot.appendChild(quickBar);
+
+    const grid = document.createElement('div');
+    Object.assign(grid.style, { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' });
+    const k1 = makeKpiCard('⏱️ 活跃任务耗时');
+    traceKpiElapsedVal = k1.val; traceKpiElapsedSub = k1.sub;
+    const k2 = makeKpiCard('🧠 深入思考累计');
+    traceKpiThinkVal = k2.val; traceKpiThinkSub = k2.sub;
+    const k3 = makeKpiCard('⏳ 内容静默 / 刷新');
+    traceKpiQuietVal = k3.val; traceKpiQuietSub = k3.sub;
+    const k4 = makeKpiCard('⚡ 确认 & 刷新');
+    traceKpiActVal = k4.val; traceKpiActSub = k4.sub;
+    grid.appendChild(k1.card);
+    grid.appendChild(k2.card);
+    grid.appendChild(k3.card);
+    grid.appendChild(k4.card);
+    tracePanelRoot.appendChild(grid);
+
+    traceSignalsBox = document.createElement('div');
+    Object.assign(traceSignalsBox.style, { display: 'flex', flexWrap: 'wrap', gap: '4px' });
+    tracePanelRoot.appendChild(traceSignalsBox);
+
+    const tlTitle = document.createElement('div');
+    tlTitle.textContent = '最近 Trace 时间线';
+    Object.assign(tlTitle.style, { fontSize: '10px', color: '#9aa0a6', marginTop: '2px' });
+    tracePanelRoot.appendChild(tlTitle);
+
+    traceEventsBox = document.createElement('div');
+    Object.assign(traceEventsBox.style, {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '4px',
+      maxHeight: '148px',
+      overflowY: 'auto',
+      paddingRight: '2px',
+    });
+    tracePanelRoot.appendChild(traceEventsBox);
+
+    document.body.appendChild(tracePanelRoot);
+  }
+
+  function renderTracePanel(precomputedStats = null) {
+    ensureTracePanel();
+    if (!tracePanelRoot || !state.tracePanelOpen || !state.badgeVisible) return;
+    const st = precomputedStats || computeTraceStatsSnapshot();
+
+    const STATUS_NAMES = {
+      THINKING: '🧠 深入思考中',
+      RUNNING: '🟢 运行中',
+      NEEDS_HUMAN: '🔴 需人工接管',
+      STALLED: '🟠 疑似卡死',
+      COMPLETED: '✅ 已完成',
+      PAUSED: '⏸️ 已暂停',
+      IDLE: '⚪ 待命',
+    };
+    traceHeaderStatusNode.textContent = 'Agent Traces · ' + (STATUS_NAMES[st.phaseKey] || st.phaseKey);
+    traceHeaderElapsedNode.textContent = 'v' + state.version;
+    if (Array.isArray(tracePanelRoot.__quickBtns)) {
+      for (const qb of tracePanelRoot.__quickBtns) {
+        try { qb.__sync(); } catch {}
+      }
+    }
+
+    traceKpiElapsedVal.textContent = st.totalElapsedText;
+    traceKpiElapsedSub.textContent =
+      '当前阶段 ' + st.phaseElapsedText + (st.wakeCount > 0 ? ' · 休眠扣减 ' + st.sleepGapText : '');
+
+    traceKpiThinkVal.textContent = st.thinkingText;
+    traceKpiThinkSub.textContent = st.totalElapsedMs > 0 ? '占活跃耗时 ' + st.thinkingPct + '%' : '暂无思考累计';
+
+    traceKpiQuietVal.textContent = st.quietText;
+    const stepStallElapsedSec = Math.max(0, Math.floor((Date.now() - (stepRecoveryState.lastProgressAt || Date.now())) / 1000));
+    const stepLimitSec = state.stepRecoveryConfig?.timeoutSec || DEFAULT_STEP_STALL_TIMEOUT_SEC;
+    traceKpiQuietSub.textContent =
+      st.wakeGraceRemainSec > 0
+        ? '唤醒缓冲 ' + st.wakeGraceRemainSec + 's'
+        : '单步 ' + formatDurationCompact(stepStallElapsedSec * 1000) + '/' + formatDurationCompact(stepLimitSec * 1000) + (st.nextRefreshRemainSec !== null ? ' · ' + st.nextRefreshRemainSec + 's刷' : '');
+
+    traceKpiActVal.textContent = st.clickedCount + ' 次确认 · ' + st.refreshCount + ' 次刷';
+    traceKpiActSub.textContent = (watchState.detectedIssue ? watchState.detectedIssue + ' · ' : '') + (watchState.isLeaderTab ? 'Leader Tab' : 'Follower Tab');
+
+    while (traceSignalsBox.firstChild) traceSignalsBox.removeChild(traceSignalsBox.firstChild);
+    const sigList = st.signals.length > 0 ? st.signals : ['idle'];
+    for (const sig of sigList.slice(0, 8)) {
+      const pill = document.createElement('span');
+      pill.textContent = sig;
+      Object.assign(pill.style, {
+        fontSize: '10px',
+        padding: '1px 6px',
+        borderRadius: '999px',
+        backgroundColor: sig === 'thinking-active' ? 'rgba(139, 92, 246, 0.28)' : sig === 'idle' ? 'rgba(255,255,255,0.08)' : 'rgba(34, 197, 94, 0.2)',
+        color: sig === 'thinking-active' ? '#ddd6fe' : sig === 'idle' ? '#9aa0a6' : '#bbf7d0',
+        border: '1px solid rgba(255,255,255,0.08)',
+      });
+      traceSignalsBox.appendChild(pill);
+    }
+
+    while (traceEventsBox.firstChild) traceEventsBox.removeChild(traceEventsBox.firstChild);
+    if (st.events.length === 0) {
+      const empty = document.createElement('div');
+      empty.textContent = '暂无流转事件，任务运行时将自动记录…';
+      Object.assign(empty.style, { fontSize: '11px', color: '#80868b', padding: '4px 0' });
+      traceEventsBox.appendChild(empty);
+    } else {
+      for (const ev of st.events.slice(0, 15)) {
+        const row = document.createElement('div');
+        Object.assign(row.style, {
+          display: 'flex',
+          alignItems: 'baseline',
+          justifyContent: 'space-between',
+          gap: '6px',
+          fontSize: '11px',
+          padding: '3px 6px',
+          borderRadius: '6px',
+          backgroundColor: 'rgba(255,255,255,0.035)',
+        });
+        const left = document.createElement('span');
+        left.textContent = ev.label + (ev.detail ? ' · ' + ev.detail : '');
+        Object.assign(left.style, { color: '#e8eaed', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: '1' });
+        const tm = document.createElement('span');
+        tm.textContent = formatShortTime(ev.ts);
+        Object.assign(tm.style, { color: '#9aa0a6', fontSize: '10px', flexShrink: '0', fontVariantNumeric: 'tabular-nums' });
+        row.appendChild(left);
+        row.appendChild(tm);
+        traceEventsBox.appendChild(row);
+      }
+    }
+  }
+
+  function ensureStatusBadge() {
+    if (!state.badgeVisible || !document.body) {
+      if (badgeRoot && badgeRoot.isConnected) badgeRoot.style.display = 'none';
+      if (tracePanelRoot && tracePanelRoot.isConnected) tracePanelRoot.style.display = 'none';
+      return;
+    }
+    if (!badgeRoot) {
+      const existing = document.getElementById('gemini-auto-confirm-badge-v06');
+      if (existing) existing.remove();
+    }
+    if (badgeRoot && badgeRoot.isConnected) {
+      badgeRoot.style.display = 'inline-flex';
+      return;
+    }
+
+    badgeRoot = document.createElement('div');
+    badgeRoot.id = 'gemini-auto-confirm-badge-v06';
+    Object.assign(badgeRoot.style, {
+      position: 'fixed',
+      right: '14px',
+      bottom: '14px',
+      zIndex: '2147483640',
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '6px',
+      padding: '5px 10px',
+      borderRadius: '999px',
+      fontSize: '12px',
+      lineHeight: '16px',
+      fontFamily: "'Google Sans', system-ui, -apple-system, sans-serif",
+      backgroundColor: 'rgba(28, 29, 33, 0.86)',
+      color: '#e8eaed',
+      boxShadow: '0 2px 8px rgba(0,0,0,0.24)',
+      cursor: 'pointer',
+      userSelect: 'none',
+      backdropFilter: 'blur(6px)',
+      transition: 'opacity 0.2s ease',
+      opacity: '0.84',
+      fontVariantNumeric: 'tabular-nums',
+    });
+
+    badgeTextNode = document.createElement('span');
+    badgeTextNode.textContent = 'AutoConfirm v1.5';
+    badgeRoot.appendChild(badgeTextNode);
+
+    const badgeScrollBtn = document.createElement('span');
+    badgeScrollBtn.textContent = '⬇';
+    badgeScrollBtn.title = '立即滚动到最新消息并恢复自动跟随';
+    Object.assign(badgeScrollBtn.style, {
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: '0 4px',
+      marginLeft: '2px',
+      borderLeft: '1px solid rgba(255,255,255,0.22)',
+      fontSize: '11px',
+      opacity: '0.92',
+    });
+    badgeScrollBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.scrollToLatestNow();
+    });
+    badgeRoot.appendChild(badgeScrollBtn);
+
+    badgeTraceBtn = document.createElement('span');
+    badgeTraceBtn.textContent = '⚙';
+    badgeTraceBtn.title = '展开/收起控制面板与 Agent Traces';
+    Object.assign(badgeTraceBtn.style, {
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: '0 4px',
+      borderLeft: '1px solid rgba(255,255,255,0.22)',
+      fontSize: '12px',
+      opacity: '0.92',
+    });
+    badgeTraceBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.setTracePanelOpen(!state.tracePanelOpen);
+    });
+    badgeRoot.appendChild(badgeTraceBtn);
+
+    badgeRoot.addEventListener('mouseenter', () => {
+      badgeRoot.style.opacity = '1';
+    });
+    badgeRoot.addEventListener('mouseleave', () => {
+      badgeRoot.style.opacity = '0.84';
+    });
+    // v1.9 点击角标正文改为展开/收起控制面板，避免误触直接暂停自动确认
+    badgeRoot.addEventListener('click', () => {
+      state.setTracePanelOpen(!state.tracePanelOpen);
+    });
+
+    document.body.appendChild(badgeRoot);
+  }
+
+  // ==================== 6.5 浏览器 Tab 状态指示器 (v1.3: 标题 Emoji 前缀 + 动态 Favicon 圆点) ====================
+  const TAB_STATUS_PREFIXES = {
+    THINKING: '🧠 ',
+    RUNNING: '🟢 ',
+    NEEDS_HUMAN: '🔴 ',
+    STALLED: '🟠 ',
+    COMPLETED: '✅ ',
+    PAUSED: '⏸️ ',
+    IDLE: '',
+  };
+  const TAB_PREFIX_STRIP_RE = /^(?:(?:🧠|🟢|🔴|🟠|✅|⏸️)\s*)+/u;
+  const TAB_FAVICON_COLORS = {
+    THINKING: '#8b5cf6',
+    RUNNING: '#22c55e',
+    NEEDS_HUMAN: '#ef4444',
+    STALLED: '#f59e0b',
+    COMPLETED: '#10b981',
+    PAUSED: '#9ca3af',
+  };
+
+  let isUpdatingTabTitle = false;
+  let isUpdatingTabFavicon = false;
+  let titleObserver = null;
+  let managedFaviconEl = null;
+  const originalFaviconHrefs = new Map();
+  const faviconDataUrlCache = Object.create(null);
+  const tabIndicatorRuntime = {
+    statusKey: 'IDLE',
+    titlePrefix: '',
+    faviconApplied: false,
+    faviconError: null,
+  };
+
+  let lastAppliedScriptPrefix = '';
+
+  function stripTabPrefix(title) {
+    const s = String(title || '');
+    if (lastAppliedScriptPrefix && s.startsWith(lastAppliedScriptPrefix)) {
+      return s.slice(lastAppliedScriptPrefix.length);
+    }
+    if (!lastAppliedScriptPrefix) {
+      return s;
+    }
+    return s.replace(TAB_PREFIX_STRIP_RE, '');
+  }
+
+  function getEffectiveTabStatusKey() {
+    if (!state.enabled) return 'PAUSED';
+    const lbl = watchState.statusLabel || 'IDLE';
+    if (
+      lbl === 'RUNNING' &&
+      Array.isArray(watchState.runningSignals) &&
+      watchState.runningSignals.includes('thinking-active') &&
+      !watchState.runningSignals.includes('pending-confirm') &&
+      !watchState.runningSignals.includes('unhydrated-confirm-card') &&
+      !watchState.runningSignals.includes('sidebar-needs-input')
+    ) {
+      return 'THINKING';
+    }
+    return Object.prototype.hasOwnProperty.call(TAB_STATUS_PREFIXES, lbl) ? lbl : 'IDLE';
+  }
+
+  function buildStatusFaviconDataUrl(statusKey) {
+    if (!TAB_FAVICON_COLORS[statusKey]) return null;
+    if (faviconDataUrlCache[statusKey]) return faviconDataUrlCache[statusKey];
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 32;
+      canvas.height = 32;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+
+      // 1. 绘制 Gemini 风格四角星（蓝紫渐变）作为清晰底座
+      const grad = ctx.createLinearGradient(2, 2, 24, 24);
+      grad.addColorStop(0, '#4285F4');
+      grad.addColorStop(0.55, '#8E75FF');
+      grad.addColorStop(1, '#D96570');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      const cx = 13;
+      const cy = 13;
+      const outer = 11.5;
+      const inner = 3.2;
+      ctx.moveTo(cx, cy - outer);
+      ctx.quadraticCurveTo(cx + inner, cy - inner, cx + outer, cy);
+      ctx.quadraticCurveTo(cx + inner, cy + inner, cx, cy + outer);
+      ctx.quadraticCurveTo(cx - inner, cy + inner, cx - outer, cy);
+      ctx.quadraticCurveTo(cx - inner, cy - inner, cx, cy - outer);
+      ctx.closePath();
+      ctx.fill();
+
+      // 2. 右下角高对比度状态圆点 + 白色描边（窄 Tab / Pinned Tab 下极易辨认）
+      const dotX = 22.5;
+      const dotY = 22.5;
+      const dotR = 7.5;
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, dotR + 2, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, dotR, 0, Math.PI * 2);
+      ctx.fillStyle = TAB_FAVICON_COLORS[statusKey];
+      ctx.fill();
+
+      // 3. 为 COMPLETED / PAUSED 叠加微小白色符号增强辨识
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      if (statusKey === 'COMPLETED') {
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(dotX - 3.3, dotY + 0.2);
+        ctx.lineTo(dotX - 0.8, dotY + 2.8);
+        ctx.lineTo(dotX + 3.6, dotY - 2.6);
+        ctx.stroke();
+      } else if (statusKey === 'PAUSED') {
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(dotX - 2.2, dotY - 3);
+        ctx.lineTo(dotX - 2.2, dotY + 3);
+        ctx.moveTo(dotX + 2.2, dotY - 3);
+        ctx.lineTo(dotX + 2.2, dotY + 3);
+        ctx.stroke();
+      }
+
+      const url = canvas.toDataURL('image/png');
+      faviconDataUrlCache[statusKey] = url;
+      return url;
+    } catch (err) {
+      tabIndicatorRuntime.faviconError = String(err && err.message ? err.message : err);
+      return null;
+    }
+  }
+
+  function restoreOriginalFavicon() {
+    try {
+      for (const [el, origHref] of originalFaviconHrefs.entries()) {
+        if (el && el.isConnected) {
+          if (origHref) el.setAttribute('href', origHref);
+          else el.removeAttribute('href');
+        } else {
+          originalFaviconHrefs.delete(el);
+        }
+      }
+      originalFaviconHrefs.clear();
+      if (managedFaviconEl && managedFaviconEl.isConnected) {
+        managedFaviconEl.remove();
+      }
+      managedFaviconEl = null;
+      tabIndicatorRuntime.faviconApplied = false;
+    } catch {}
+  }
+
+  function applyTabFavicon(statusKey) {
+    if (!state.tabIndicator || !TAB_FAVICON_COLORS[statusKey]) {
+      restoreOriginalFavicon();
+      return;
+    }
+    const dataUrl = buildStatusFaviconDataUrl(statusKey);
+    if (!dataUrl) {
+      restoreOriginalFavicon();
+      return;
+    }
+    try {
+      const existingIcons = Array.from(document.querySelectorAll('link[rel~="icon"]')).filter(
+        (el) => el !== managedFaviconEl && el.getAttribute('data-gac-favicon') !== '1'
+      );
+      isUpdatingTabFavicon = true;
+      try {
+        if (existingIcons.length > 0) {
+          for (const el of existingIcons) {
+            const curHref = el.getAttribute('href') || '';
+            if (curHref && !curHref.startsWith('data:image/png;base64,')) {
+              originalFaviconHrefs.set(el, curHref);
+            }
+            if (curHref !== dataUrl) {
+              el.setAttribute('href', dataUrl);
+            }
+          }
+          if (managedFaviconEl && managedFaviconEl.isConnected) {
+            managedFaviconEl.remove();
+            managedFaviconEl = null;
+          }
+        } else {
+          if (!managedFaviconEl || !managedFaviconEl.isConnected) {
+            managedFaviconEl = document.createElement('link');
+            managedFaviconEl.rel = 'icon';
+            managedFaviconEl.type = 'image/png';
+            managedFaviconEl.setAttribute('data-gac-favicon', '1');
+            (document.head || document.documentElement).appendChild(managedFaviconEl);
+          }
+          if (managedFaviconEl.getAttribute('href') !== dataUrl) {
+            managedFaviconEl.setAttribute('href', dataUrl);
+          }
+        }
+      } finally {
+        isUpdatingTabFavicon = false;
+      }
+      tabIndicatorRuntime.faviconApplied = true;
+      tabIndicatorRuntime.faviconError = null;
+    } catch (err) {
+      tabIndicatorRuntime.faviconApplied = false;
+      tabIndicatorRuntime.faviconError = String(err && err.message ? err.message : err);
+    }
+  }
+
+  function applyTabTitle(statusKey) {
+    try {
+      const clean = stripTabPrefix(document.title || 'Gemini');
+      const prefix = state.tabIndicator ? (TAB_STATUS_PREFIXES[statusKey] || '') : '';
+      const desired = prefix + clean;
+      tabIndicatorRuntime.titlePrefix = prefix;
+      lastAppliedScriptPrefix = prefix;
+      if (document.title !== desired) {
+        isUpdatingTabTitle = true;
+        try {
+          document.title = desired;
+        } finally {
+          isUpdatingTabTitle = false;
+        }
+      }
+    } catch {}
+  }
+
+  function syncTabIndicator() {
+    const statusKey = getEffectiveTabStatusKey();
+    tabIndicatorRuntime.statusKey = statusKey;
+    applyTabTitle(statusKey);
+    applyTabFavicon(statusKey);
+  }
+
+  function restoreTabIndicator() {
+    try {
+      const clean = stripTabPrefix(document.title);
+      if (document.title !== clean) {
+        isUpdatingTabTitle = true;
+        try {
+          document.title = clean;
+        } finally {
+          isUpdatingTabTitle = false;
+        }
+      }
+    } catch {}
+    restoreOriginalFavicon();
+    tabIndicatorRuntime.statusKey = 'IDLE';
+    tabIndicatorRuntime.titlePrefix = '';
+    lastAppliedScriptPrefix = '';
+  }
+
+  function ensureTitleObserver() {
+    if (titleObserver) return;
+    try {
+      const head = document.head || document.documentElement;
+      if (!head) return;
+      titleObserver = new MutationObserver(() => {
+        if (!state.tabIndicator) return;
+        const statusKey = getEffectiveTabStatusKey();
+        if (!isUpdatingTabTitle) {
+          const expectedPrefix = TAB_STATUS_PREFIXES[statusKey] || '';
+          if (expectedPrefix && !(document.title || '').startsWith(expectedPrefix)) {
+            applyTabTitle(statusKey);
+          }
+        }
+        if (!isUpdatingTabFavicon && TAB_FAVICON_COLORS[statusKey]) {
+          const expectedUrl = buildStatusFaviconDataUrl(statusKey);
+          const iconEls = Array.from(document.querySelectorAll('link[rel~="icon"]'));
+          if (expectedUrl && (iconEls.length === 0 || iconEls.some((el) => el.getAttribute('href') !== expectedUrl))) {
+            applyTabFavicon(statusKey);
+          }
+        }
+      });
+      titleObserver.observe(head, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href'] });
+    } catch {}
+  }
+
+  // ==================== 6.3 单步超时 (默认10min) 三段式自愈：刷新 -> 暂停取消 -> 发送 continue (v1.8 加固版) ====================
+  function loadStepRecoveryCfg() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_STEP_RECOVERY_CFG);
+      if (raw) {
+        const p = JSON.parse(raw);
+        return {
+          enabled: p.enabled !== false,
+          timeoutSec: Math.max(120, Math.min(3600, Number(p.timeoutSec) || DEFAULT_STEP_STALL_TIMEOUT_SEC)),
+          continuePrompt: typeof p.continuePrompt === 'string' && p.continuePrompt.trim() ? p.continuePrompt.trim() : 'continue',
+        };
+      }
+    } catch {}
+    return { enabled: true, timeoutSec: DEFAULT_STEP_STALL_TIMEOUT_SEC, continuePrompt: 'continue' };
+  }
+
+  function loadStepRecoverySession(pathname = location.pathname) {
+    const now = Date.now();
+    try {
+      const raw = sessionStorage.getItem(SESSION_STEP_RECOVERY_PREFIX + pathname);
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (p && typeof p === 'object') {
+          return {
+            pathname,
+            phase: p.phase || 'NONE', // NONE | POST_RELOAD_CHECK | SEND_CONTINUE
+            lastProgressHash: p.lastProgressHash || '',
+            lastProgressAt: Number(p.lastProgressAt) || now,
+            triggeredAt: Number(p.triggeredAt) || 0,
+            baselineHash: p.baselineHash || '',
+            baselineQueryCount: Math.max(0, Number(p.baselineQueryCount) || 0),
+            baselineResponseCount: Math.max(0, Number(p.baselineResponseCount) || 0),
+            baselinePureLen: Math.max(0, Number(p.baselinePureLen) || 0),
+            recoveryCount: Math.max(0, Number(p.recoveryCount) || 0),
+            lastActionAt: Number(p.lastActionAt) || 0,
+            lastOutcome: p.lastOutcome || '',
+          };
+        }
+      }
+    } catch {}
+    return {
+      pathname,
+      phase: 'NONE',
+      lastProgressHash: '',
+      lastProgressAt: now,
+      triggeredAt: 0,
+      baselineHash: '',
+      baselineQueryCount: 0,
+      baselineResponseCount: 0,
+      baselinePureLen: 0,
+      recoveryCount: 0,
+      lastActionAt: 0,
+      lastOutcome: '',
+    };
+  }
+
+  let stepRecoveryState = loadStepRecoverySession(location.pathname);
+  let stepRecoveryBusy = false;
+  let stepRecoveryAttemptSeq = 0;
+  let stepRecoveryStopWaitTimer = null;
+  let stepRecoverySendClickTimer = null;
+  let stepRecoveryVerifyTimer = null;
+
+  function cancelPendingStepRecoveryTimers(reason = '') {
+    stepRecoveryAttemptSeq += 1;
+    stepRecoveryBusy = false;
+    if (stepRecoveryStopWaitTimer) {
+      clearTimeout(stepRecoveryStopWaitTimer);
+      stepRecoveryStopWaitTimer = null;
+    }
+    if (stepRecoverySendClickTimer) {
+      clearTimeout(stepRecoverySendClickTimer);
+      stepRecoverySendClickTimer = null;
+    }
+    if (stepRecoveryVerifyTimer) {
+      clearTimeout(stepRecoveryVerifyTimer);
+      stepRecoveryVerifyTimer = null;
+    }
+    if (reason && stepRecoveryState && stepRecoveryState.phase !== 'NONE') {
+      stepRecoveryState.phase = 'NONE';
+      stepRecoveryState.lastOutcome = 'cancelled:' + reason;
+      saveStepRecoverySession();
+    }
+  }
+
+  function saveStepRecoverySession() {
+    try {
+      sessionStorage.setItem(SESSION_STEP_RECOVERY_PREFIX + stepRecoveryState.pathname, JSON.stringify(stepRecoveryState));
+    } catch {}
+  }
+
+  function switchStepRecoverySession(newPath) {
+    if (stepRecoveryState.pathname === newPath) return;
+    cancelPendingStepRecoveryTimers('route-change');
+    saveStepRecoverySession();
+    stepRecoveryState = loadStepRecoverySession(newPath);
+  }
+
+  function findActiveStopButton() {
+    const btns = document.querySelectorAll(
+      'button[aria-label="停止回答"], button[aria-label="停止生成"], button[aria-label="停止"], button[aria-label="Stop response"], button[aria-label="Stop generating"], button[aria-label="Stop"], button.stop, input-area-v2 button[jslog^="188689;"]'
+    );
+    for (const b of btns) {
+      if (!b.disabled && b.getAttribute('aria-disabled') !== 'true' && isElementVisible(b)) {
+        return b;
+      }
+    }
+    return null;
+  }
+
+  function findChatEditorAndSendButton(anchorEditor = null) {
+    const editor =
+      anchorEditor && anchorEditor.isConnected
+        ? anchorEditor
+        : document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
+          document.querySelector('.text-input-field [contenteditable="true"]') ||
+          document.querySelector('[role="textbox"][contenteditable="true"]') ||
+          document.querySelector('rich-textarea .ql-editor');
+    const container =
+      (editor && editor.closest('input-area-v2, .input-area-container, form, .text-input-field')) || document;
+    const sendCandidates = container.querySelectorAll(
+      'button[aria-label*="发送"], button[aria-label*="Send"], button.send-button, input-area-v2 button[jslog^="173899;"]'
+    );
+    let sendBtn = null;
+    for (const b of sendCandidates) {
+      const aria = (b.getAttribute('aria-label') || '').trim();
+      if (/反馈|feedback/i.test(aria)) continue;
+      if (!b.disabled && b.getAttribute('aria-disabled') !== 'true' && isElementVisible(b)) {
+        sendBtn = b;
+        break;
+      }
+    }
+    return { editor, sendBtn };
+  }
+
+  function acquireContinueIdempotencyLock(pathname) {
+    const key = LOCK_CONTINUE_PREFIX + pathname;
+    const now = Date.now();
+    try {
+      const prev = Number(localStorage.getItem(key) || 0);
+      if (prev > 0 && now - prev < CONTINUE_IDEMPOTENCY_TTL_MS) return false;
+      localStorage.setItem(key, String(now));
+      return true;
+    } catch {
+      return true;
+    }
+  }
+
+  function abortRecoveryWithCooldown(outcome, clearEditorEl = null) {
+    if (clearEditorEl && clearEditorEl.isConnected) {
+      try {
+        clearEditorEl.textContent = '';
+        clearEditorEl.dispatchEvent(new InputEvent('input', { bubbles: true, data: '', inputType: 'deleteContentBackward' }));
+      } catch {}
+    }
+    const now = Date.now();
+    stepRecoveryBusy = false;
+    stepRecoveryState.phase = 'NONE';
+    stepRecoveryState.lastOutcome = outcome;
+    stepRecoveryState.lastActionAt = now;
+    stepRecoveryState.cooldownUntilTs = now + RECOVERY_FAILURE_COOLDOWN_MS;
+    saveStepRecoverySession();
+  }
+
+  function buildSemanticProgressHash(snap) {
+    return [
+      snap.queryCount,
+      snap.responseCount,
+      snap.pureAnswerLength,
+      hashString((snap.pureAnswerSnippet || '') + '|' + (snap.thinkingHeaderText || '')),
+      snap.planPillText || '',
+      watchState.totalClickedInRun,
+    ].join(':');
+  }
+
+  function evaluateStepStallRecovery(snap, signals) {
+    // 先执行唤醒与时间记账，确保睡眠/冻结刚恢复时先扣减休眠空洞并立起 wakeReloadGraceUntilTs 护栏
+    accumulateTraceDurations(getEffectiveTabStatusKey());
+
+    const cfg = state.stepRecoveryConfig;
+    if (!cfg || !cfg.enabled || !state.enabled || !watchState.isConversationPage || !watchState.isLeaderTab) {
+      if (stepRecoveryBusy) cancelPendingStepRecoveryTimers('disabled-or-not-leader');
+      return;
+    }
+    if (stepRecoveryBusy) return;
+
+    const now = Date.now();
+    const targetPath = currentPath;
+    const progressHash = buildSemanticProgressHash(snap);
+
+    // 1) 阶段二/三：刷新回来后的续接执行（兼容 POST_RELOAD_CHECK 与异常中断遗留的 SEND_CONTINUE）
+    if (stepRecoveryState.phase === 'POST_RELOAD_CHECK' || stepRecoveryState.phase === 'SEND_CONTINUE') {
+      if (stepRecoveryState.pathname !== targetPath) {
+        cancelPendingStepRecoveryTimers('pathname-mismatch');
+        return;
+      }
+      // 严守恢复次数上限（防止跨阶段超限）
+      if (stepRecoveryState.recoveryCount >= MAX_STEP_RECOVERIES_PER_RUN) {
+        stepRecoveryState.phase = 'NONE';
+        stepRecoveryState.lastOutcome = 'aborted-max-recoveries';
+        saveStepRecoverySession();
+        return;
+      }
+      // 等待刷新后至少 12s 且会话 DOM 真正水合完成
+      if (now - pageBootAt < 12000 || !watchState.isHydrated) return;
+      if (now < wakeReloadGraceUntilTs || navigator.onLine === false) return;
+      if (hasUnsentUserDraft() || isUserActivelyTypingOrInteracting()) {
+        stepRecoveryState.phase = 'NONE';
+        stepRecoveryState.lastOutcome = 'aborted-user-active';
+        saveStepRecoverySession();
+        return;
+      }
+
+      // 若刷新后已完结，或语义进展（回复轮次增加、纯正文实质增长 >=30 字、出现完成底栏）已发生，则中止自愈
+      const semanticallyProgressed =
+        (stepRecoveryState.baselineQueryCount > 0 && snap.queryCount > stepRecoveryState.baselineQueryCount) ||
+        (stepRecoveryState.baselineResponseCount > 0 && snap.responseCount > stepRecoveryState.baselineResponseCount) ||
+        (snap.pureAnswerLength >= (stepRecoveryState.baselinePureLen || 0) + 30) ||
+        snap.hasGoalFooter ||
+        snap.hasCompletedFooter;
+      if (watchState.statusLabel === 'COMPLETED' || snap.sidebarBadgeState === 'UNREAD_DONE' || semanticallyProgressed) {
+        stepRecoveryState.phase = 'NONE';
+        stepRecoveryState.lastProgressHash = progressHash;
+        stepRecoveryState.lastProgressAt = now;
+        stepRecoveryState.lastOutcome = 'recovered-after-reload';
+        saveStepRecoverySession();
+        recordTraceEvent('step-recovery', '✅ 刷新后已恢复/完结', '无需中断重发');
+        return;
+      }
+      // 若发现待点确认卡，交给自动确认处理
+      if (findConfirmButtons().length > 0) {
+        stepRecoveryState.phase = 'NONE';
+        stepRecoveryState.lastProgressAt = now;
+        stepRecoveryState.lastOutcome = 'confirm-button-found-after-reload';
+        saveStepRecoverySession();
+        recordTraceEvent('step-recovery', '⚡ 刷新后发现确认卡', '交由自动确认处理');
+        return;
+      }
+
+      const stopBtn = findActiveStopButton();
+      // 必须仍处于活跃运行或曾明确处于本次运行任务中，防止从普通 IDLE 历史页误发 continue
+      const stillStuckRunning = !!(stopBtn || signals.length > 0 || watchState.active || watchState.hadSubstantiveRun);
+      if (!stillStuckRunning) {
+        stepRecoveryState.phase = 'NONE';
+        stepRecoveryState.lastOutcome = 'aborted-not-running';
+        saveStepRecoverySession();
+        return;
+      }
+
+      const myAttemptId = ++stepRecoveryAttemptSeq;
+      const isAttemptStillValid = () =>
+        stepRecoveryAttemptSeq === myAttemptId &&
+        state.enabled &&
+        state.stepRecoveryConfig?.enabled &&
+        location.pathname === targetPath &&
+        currentPath === targetPath &&
+        stepRecoveryState.pathname === targetPath &&
+        watchState.isLeaderTab &&
+        navigator.onLine !== false &&
+        !isUserActivelyTypingOrInteracting();
+
+      stepRecoveryBusy = true;
+      if (stopBtn && stepRecoveryState.phase === 'POST_RELOAD_CHECK') {
+        recordTraceEvent('step-recovery', '⏹️ 单步超时自愈 第2步', '暂停/取消卡死任务');
+        dispatchRobustClick(stopBtn);
+      } else {
+        recordTraceEvent('step-recovery', '⏹️ 单步超时自愈 第2步', '准备续发 continue');
+      }
+      stepRecoveryState.phase = 'SEND_CONTINUE';
+      stepRecoveryState.lastActionAt = now;
+      saveStepRecoverySession();
+
+      // v1.10: Stop 后置条件轮询（最多 9s，3s 处允许幂等补点一次）-> 幂等锁 -> 注入 -> 渐进 4.5s 发送校验
+      const stopStartTs = Date.now();
+      let retriedStop = false;
+      const waitStopSettled = () => {
+        stepRecoveryStopWaitTimer = null;
+        if (!isAttemptStillValid() || hasUnsentUserDraft()) {
+          cancelPendingStepRecoveryTimers('aborted-before-inject');
+          return;
+        }
+        const lingeringStop = findActiveStopButton();
+        if (lingeringStop) {
+          const elapsed = Date.now() - stopStartTs;
+          if (!retriedStop && elapsed >= 3000) {
+            retriedStop = true;
+            try { dispatchRobustClick(lingeringStop, { fallbackPointer: true }); } catch {}
+          }
+          if (elapsed < 9000) {
+            stepRecoveryStopWaitTimer = setTimeout(waitStopSettled, 500);
+            return;
+          }
+          abortRecoveryWithCooldown('send-failed:stop-not-confirmed');
+          recordTraceEvent('step-recovery', '⚠️ 停止按钮未确认消失', '冷却 120s 避免重复发送');
+          renderBadgeText();
+          return;
+        }
+
+        if (!acquireContinueIdempotencyLock(targetPath)) {
+          abortRecoveryWithCooldown('skipped-continue-idempotency-lock');
+          return;
+        }
+
+        const promptText = (cfg.continuePrompt || 'continue').trim();
+        const preSendQueryCount = document.querySelectorAll('user-query').length || snap.queryCount || 0;
+        const { editor } = findChatEditorAndSendButton();
+        if (!editor || !editor.isConnected) {
+          abortRecoveryWithCooldown('send-failed:editor-not-found');
+          return;
+        }
+
+        try {
+          editor.focus();
+          const sel = window.getSelection();
+          if (sel) {
+            const range = document.createRange();
+            range.selectNodeContents(editor);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          let inserted = false;
+          try { inserted = document.execCommand('insertText', false, promptText); } catch {}
+          if (!inserted || (editor.textContent || '').trim() !== promptText) {
+            editor.textContent = promptText;
+            editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText, inputType: 'insertText' }));
+          }
+        } catch (e) {
+          abortRecoveryWithCooldown('send-failed:inject-error', editor);
+          return;
+        }
+
+        stepRecoverySendClickTimer = setTimeout(() => {
+          stepRecoverySendClickTimer = null;
+          if (!isAttemptStillValid() || !editor.isConnected) {
+            cancelPendingStepRecoveryTimers('aborted-before-send-click');
+            return;
+          }
+          const currentDraft = (editor.textContent || '').replace(/\u200b/g, '').trim();
+          if (currentDraft !== promptText) {
+            cancelPendingStepRecoveryTimers('draft-modified-by-user');
+            return;
+          }
+          const { sendBtn } = findChatEditorAndSendButton(editor);
+          if (!sendBtn) {
+            abortRecoveryWithCooldown('send-failed:no-enabled-send-button', editor);
+            recordTraceEvent('step-recovery', '⚠️ 自动发送 continue 失败', '发送按钮不可用（冷却 120s）');
+            renderBadgeText();
+            return;
+          }
+
+          // 非幂等发送动作默认仅单次原生 .click()
+          dispatchRobustClick(sendBtn, { fallbackPointer: false });
+
+          const verifyDeadline = Date.now() + 4500;
+          const pollSendVerify = () => {
+            stepRecoveryVerifyTimer = null;
+            if (!isAttemptStillValid()) {
+              cancelPendingStepRecoveryTimers('aborted-during-send-verify');
+              return;
+            }
+            const afterDraft = editor.isConnected ? (editor.textContent || '').replace(/\u200b/g, '').trim() : '';
+            const afterQueryCount = document.querySelectorAll('user-query').length;
+            const sendVerified = afterQueryCount > preSendQueryCount || afterDraft.length === 0 || !!findActiveStopButton();
+            if (sendVerified) {
+              stepRecoveryBusy = false;
+              const doneTs = Date.now();
+              stepRecoveryState.phase = 'NONE';
+              stepRecoveryState.lastActionAt = doneTs;
+              stepRecoveryState.lastProgressAt = doneTs;
+              stepRecoveryState.lastProgressHash = '';
+              stepRecoveryState.recoveryCount += 1;
+              stepRecoveryState.lastOutcome = 'sent-continue:verified';
+              watchState.active = true;
+              watchState.hadSubstantiveRun = true;
+              watchState.step = 0;
+              watchState.unchangedRefreshStreak = 0;
+              watchState.statusLabel = 'RUNNING';
+              saveWatchSession(targetPath, watchState);
+              recordTraceEvent('step-recovery', '▶️ 单步超时自愈 第3步', '已确认发送 continue (#' + stepRecoveryState.recoveryCount + ')');
+              saveStepRecoverySession();
+              renderBadgeText();
+              return;
+            }
+            if (Date.now() < verifyDeadline) {
+              stepRecoveryVerifyTimer = setTimeout(pollSendVerify, 500);
+              return;
+            }
+            abortRecoveryWithCooldown('send-failed:unverified-submission', editor);
+            recordTraceEvent('step-recovery', '⚠️ 自动发送 continue 超时未确认', '已清空草稿并冷却 120s');
+            renderBadgeText();
+          };
+          stepRecoveryVerifyTimer = setTimeout(pollSendVerify, 600);
+        }, 600);
+      };
+      stepRecoveryStopWaitTimer = setTimeout(waitStopSettled, stopBtn ? 1000 : 500);
+      return;
+    }
+
+    // 2) 非运行态归零单步计时，不触发超时
+    if (watchState.statusLabel !== 'RUNNING' || !watchState.active) {
+      stepRecoveryState.lastProgressHash = progressHash;
+      stepRecoveryState.lastProgressAt = now;
+      stepRecoveryState.recoveryCount = 0;
+      return;
+    }
+
+    // 若语义进度有变化，刷新单步进度时间
+    if (!stepRecoveryState.lastProgressHash || progressHash !== stepRecoveryState.lastProgressHash) {
+      stepRecoveryState.lastProgressHash = progressHash;
+      stepRecoveryState.lastProgressAt = now;
+      saveStepRecoverySession();
+      return;
+    }
+
+    // 3) 阶段一：单步无进展超过阈值 (默认 10 分钟 = 600s) -> 先刷新页面
+    const timeoutMs = (cfg.timeoutSec || DEFAULT_STEP_STALL_TIMEOUT_SEC) * 1000;
+    const stepStalledMs = Math.max(0, now - (stepRecoveryState.lastProgressAt || now));
+    if (
+      stepStalledMs >= timeoutMs &&
+      stepRecoveryState.recoveryCount < MAX_STEP_RECOVERIES_PER_RUN &&
+      now >= wakeReloadGraceUntilTs &&
+      now >= (stepRecoveryState.cooldownUntilTs || 0) &&
+      navigator.onLine !== false &&
+      !hasUnsentUserDraft() &&
+      !isForegroundReadingOrActive() &&
+      findConfirmButtons().length === 0
+    ) {
+      stepRecoveryState.phase = 'POST_RELOAD_CHECK';
+      stepRecoveryState.triggeredAt = now;
+      stepRecoveryState.baselineHash = snap.contentHash;
+      stepRecoveryState.baselineQueryCount = snap.queryCount;
+      stepRecoveryState.baselineResponseCount = snap.responseCount;
+      stepRecoveryState.baselinePureLen = snap.pureAnswerLength;
+      stepRecoveryState.lastActionAt = now;
+      stepRecoveryState.lastOutcome = 'reloading-for-recovery';
+      saveStepRecoverySession();
+
+      recordTraceEvent('step-recovery', '🚨 单步超时 (> ' + Math.round(timeoutMs / 60000) + 'm) 第1步', '刷新页面后执行取消并 continue');
+      saveTraceSession();
+      watchState.refreshCount += 1;
+      watchState.lastRefreshAt = new Date().toISOString();
+      watchState.scrollPending = true;
+      watchState.deferredScrollUntilVisible = !!document.hidden;
+      saveWatchSession(targetPath, watchState);
+      location.reload();
+    }
+  }
+
+  function renderBadgeText() {
+    accumulateTraceDurations(getEffectiveTabStatusKey());
+    syncTabIndicator();
+    ensureStatusBadge();
+    if (!badgeTextNode || !state.badgeVisible) return;
+
+    if (!state.enabled) {
+      badgeTextNode.textContent = '自动确认: 已暂停 (点击开启)';
+      badgeRoot.style.backgroundColor = 'rgba(95, 99, 104, 0.85)';
+      return;
+    }
+
+    const modeTag =
+      defaultsState.currentConversationMode === 'TASK'
+        ? 'Task'
+        : defaultsState.currentConversationMode === 'CHAT'
+          ? 'Chat'
+          : '';
+    const modelShort = defaultsState.detectedEffortText ? defaultsState.detectedEffortText.replace(/\s+/g, '') : '';
+    const modelSuffix = modelShort ? '·' + modelShort : (defaultsState.isHighEffortInChat ? '·High' : '');
+    const modePrefix = modeTag ? '[' + modeTag + modelSuffix + '] ' : (modelShort ? '[' + modelShort + '] ' : '');
+    const issuePrefix = watchState.detectedIssue ? watchState.detectedIssue + ' · ' : '';
+    const effectiveKey = getEffectiveTabStatusKey();
+
+    if (effectiveKey === 'NEEDS_HUMAN') {
+      badgeTextNode.textContent = modePrefix + issuePrefix + '🔴 需人工接管 · 已点 ' + watchState.totalClickedInRun;
+      badgeRoot.style.backgroundColor = 'rgba(180, 40, 35, 0.9)';
+    } else if (effectiveKey === 'STALLED') {
+      badgeTextNode.textContent = modePrefix + issuePrefix + '🟠 疑似卡死 · 已刷 ' + watchState.refreshCount;
+      badgeRoot.style.backgroundColor = 'rgba(165, 95, 15, 0.9)';
+    } else if (effectiveKey === 'THINKING' || effectiveKey === 'RUNNING') {
+      const isThinkingNow = effectiveKey === 'THINKING';
+      const traceSnap = computeTraceStatsSnapshot();
+      const quietTag = traceSnap.quietMs >= 15000 ? ' · 等 ' + traceSnap.quietText : '';
+      badgeTextNode.textContent =
+        modePrefix +
+        issuePrefix +
+        (isThinkingNow ? '🧠 深入思考 ' : '🟢 运行中 ') +
+        traceSnap.totalElapsedText +
+        quietTag +
+        ' · 点' +
+        watchState.totalClickedInRun;
+      badgeRoot.style.backgroundColor = isThinkingNow ? 'rgba(109, 40, 217, 0.92)' : 'rgba(25, 103, 210, 0.9)';
+      renderTracePanel(traceSnap);
+      return;
+    } else if (effectiveKey === 'COMPLETED') {
+      const traceSnap = computeTraceStatsSnapshot();
+      badgeTextNode.textContent = modePrefix + issuePrefix + '✅ 已完成 ' + traceSnap.totalElapsedText + ' · 共点 ' + watchState.totalClickedInRun;
+      badgeRoot.style.backgroundColor = 'rgba(19, 115, 51, 0.9)';
+      renderTracePanel(traceSnap);
+      return;
+    } else {
+      badgeTextNode.textContent = modePrefix + issuePrefix + '待命 v1.10.0 · 已点 ' + state.clickedCount;
+      badgeRoot.style.backgroundColor = 'rgba(28, 29, 33, 0.84)';
+    }
+    renderTracePanel();
+  }
+
+  // ==================== 7. 低抖动自动刷新与防抖完结状态机 ====================
+
+  let currentPath = location.pathname;
+  const restored = loadWatchSession(currentPath);
+
+  const watchState = {
+    tabId,
+    isLeaderTab: true,
+    pathname: currentPath,
+    isConversationPage: isConversationPage(currentPath),
+    isHydrated: false,
+    statusLabel: restored.active ? 'RUNNING' : 'IDLE',
+    detectedIssue: '',
+    isTaskRunning: false,
+    runningSignals: [],
+    humanBlockers: [],
+    active: restored.active,
+    hadSubstantiveRun: restored.hadSubstantiveRun,
+    step: restored.step,
+    refreshCount: restored.refreshCount,
+    unchangedRefreshStreak: restored.unchangedRefreshStreak,
+    lastRefreshContentHash: restored.lastRefreshContentHash,
+    lastResponseCount: restored.lastResponseCount,
+    lastPureLength: restored.lastPureLength,
+    lastFastHealReloadTs: restored.lastFastHealReloadTs,
+    totalClickedInRun: restored.totalClickedInRun,
+    runStartedAt: restored.runStartedAt,
+    lastRefreshAt: restored.lastRefreshAt,
+    nextRefreshAt: null,
+    nextDelaySec: null,
+    scrollPending: restored.scrollPending,
+    deferredScrollUntilVisible: restored.deferredScrollUntilVisible,
+    lastScrollAt: null,
+    lastEvent: null,
+  };
+
+  let refreshTimer = null;
+  let nextRefreshTs = 0;
+  let idleSinceTs = 0;
+  let lastClickTs = 0;
+  let unhydratedConfirmSinceTs = 0;
+
+  function clearRefreshTimer() {
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    nextRefreshTs = 0;
+    watchState.nextRefreshAt = null;
+    watchState.nextDelaySec = null;
+  }
+
+  function deferRefreshBy(sec, reason) {
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    nextRefreshTs = Date.now() + sec * 1000;
+    watchState.nextDelaySec = sec;
+    watchState.nextRefreshAt = new Date(nextRefreshTs).toISOString();
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      maybeTriggerRefresh();
+    }, sec * 1000);
+    console.log('[Gemini Auto-Confirm v1.2] refresh deferred by ' + sec + 's (' + reason + ')');
+  }
+
+  function scheduleExponentialRefresh() {
+    if (!state.autoRefresh || !watchState.active || !watchState.isConversationPage || !watchState.isLeaderTab) {
+      clearRefreshTimer();
+      return;
+    }
+    if (nextRefreshTs > 0) return;
+
+    const delaySec = computeDelaySec(watchState.step, state.refreshConfig, true);
+    nextRefreshTs = Date.now() + delaySec * 1000;
+    watchState.nextDelaySec = delaySec;
+    watchState.nextRefreshAt = new Date(nextRefreshTs).toISOString();
+
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      maybeTriggerRefresh();
+    }, delaySec * 1000);
+  }
+
+  function maybeTriggerRefresh() {
+    watchState.isLeaderTab = acquireOrCheckLeader(currentPath);
+    if (!state.autoRefresh || !watchState.active || !watchState.isConversationPage || !watchState.isLeaderTab) {
+      clearRefreshTimer();
+      return;
+    }
+    if (nextRefreshTs <= 0 || Date.now() < nextRefreshTs - 500) return;
+
+    const snap = inspectConversationContent();
+    const signals = detectRunningSignals(snap);
+    const blockers = detectHumanTakeoverBlockers();
+
+    watchState.runningSignals = signals;
+    watchState.humanBlockers = blockers;
+    watchState.isTaskRunning = signals.length > 0;
+
+    if (blockers.length > 0) {
+      clearRefreshTimer();
+      watchState.statusLabel = 'NEEDS_HUMAN';
+      emitLowNoiseNotification('NEEDS_HUMAN', snap, blockers.join(','));
+      renderBadgeText();
+      return;
+    }
+
+    if (!watchState.isTaskRunning && isTrulyCompletedResponse(snap, signals)) {
+      clearRefreshTimer();
+      return;
+    }
+
+    // 减抖动核心 0 (v1.2 硬性最小刷新时间)：距离页面加载或上次刷新不足 minIntervalSec (默认 120s) 时，严禁刷新
+    const minIntervalMs = Math.max(60, Number(state.refreshConfig.minIntervalSec) || 120) * 1000;
+    const lastReloadTs = watchState.lastRefreshAt ? Date.parse(watchState.lastRefreshAt) || 0 : 0;
+    const elapsedSinceBootOrReload = Math.min(
+      Date.now() - pageBootAt,
+      lastReloadTs > 0 ? Date.now() - lastReloadTs : Infinity
+    );
+    if (elapsedSinceBootOrReload < minIntervalMs) {
+      const waitRemainSec = Math.max(15, Math.ceil((minIntervalMs - elapsedSinceBootOrReload) / 1000));
+      deferRefreshBy(waitRemainSec, 'min-refresh-interval-floor');
+      renderBadgeText();
+      return;
+    }
+
+    // 减抖动核心 1：过去 suppressWhileStreamingSec (默认 45s) 内流式回复仍在增长，顺延不强刷
+    const suppressMs = (state.refreshConfig.suppressWhileStreamingSec || 45) * 1000;
+    if (snap.msSinceContentChange < suppressMs && !snap.hasUnhydratedConfirmCard) {
+      deferRefreshBy(30, 'stream-actively-growing');
+      renderBadgeText();
+      return;
+    }
+
+    // 减抖动核心 1.5 (v1.5 睡眠/冻结唤醒护栏)：刚从睡眠/冻结唤醒 8s 内禁止立即刷新，等待网络与 WebSocket 恢复
+    if (Date.now() < wakeReloadGraceUntilTs) {
+      deferRefreshBy(Math.max(10, Math.ceil((wakeReloadGraceUntilTs - Date.now()) / 1000)), 'wake-network-grace');
+      renderBadgeText();
+      return;
+    }
+
+    // 减抖动核心 2：5 重护栏（用户最近 45s 有真实操作/选中文本/草稿/刚点过按钮 30s 内绝不刷）
+    const sinceClick = Date.now() - lastClickTs;
+    if (
+      sinceClick < POST_CLICK_COOLDOWN_MS ||
+      signals.includes('pending-confirm') ||
+      hasUnsentUserDraft() ||
+      isForegroundReadingOrActive() ||
+      navigator.onLine === false
+    ) {
+      deferRefreshBy(30, isForegroundReadingOrActive() ? 'user-active-guard' : 'safety-guard-active');
+      renderBadgeText();
+      return;
+    }
+
+    // 减抖动核心 3：真卡死封顶判断（若侧边栏仍显示服务端 IN_PROGRESS 或 NEEDS_INPUT，说明后台仍在跑或等待水合，不误判为真卡死）
+    const serverExplicitlyActive = snap.sidebarBadgeState === 'IN_PROGRESS' || snap.sidebarBadgeState === 'NEEDS_INPUT';
+    if (watchState.lastRefreshContentHash && watchState.lastRefreshContentHash === snap.contentHash && !serverExplicitlyActive) {
+      watchState.unchangedRefreshStreak += 1;
+    } else {
+      watchState.unchangedRefreshStreak = 0;
+    }
+    watchState.lastRefreshContentHash = snap.contentHash;
+
+    if (watchState.unchangedRefreshStreak >= (state.refreshConfig.maxStallRefreshes || 3)) {
+      watchState.statusLabel = 'STALLED';
+      watchState.active = false;
+      clearRefreshTimer();
+      saveWatchSession(watchState.pathname, watchState);
+      emitLowNoiseNotification('STALLED', snap, '连续刷新 ' + watchState.unchangedRefreshStreak + ' 次无新内容输出');
+      updateGlobalTabRegistry('STALLED', snap);
+      renderBadgeText();
+      return;
+    }
+
+    recordTraceEvent('refresh', '🔄 触发后台自动刷新 #' + (watchState.refreshCount + 1), (document.hidden ? '后台' : '前台') + ' · step=' + (watchState.step + 1));
+    saveTraceSession();
+    watchState.step += 1;
+    watchState.refreshCount += 1;
+    watchState.lastRefreshAt = new Date().toISOString();
+    watchState.scrollPending = true;
+    watchState.deferredScrollUntilVisible = !!document.hidden;
+    saveWatchSession(watchState.pathname, watchState);
+
+    location.reload();
+  }
+
+  function handleRouteChange(newPath) {
+    if (newPath === currentPath) return;
+    releaseLeaderIfOwned(currentPath);
+    currentPath = newPath;
+    clearRefreshTimer();
+    stopScrollLoop(false);
+    idleSinceTs = 0;
+    unhydratedConfirmSinceTs = 0;
+    lastObservedContentHash = '';
+    lastContentChangeTs = Date.now();
+
+    userPausedAutoFollow = false;
+    if (isAppRootPage(newPath)) {
+      zeroStateEnteredAt = Date.now();
+      autoTaskAppliedForCurrentZeroState = false;
+      autoNeonAppliedForCurrentZeroState = false;
+      userManuallyChoseChatMode = false;
+      userManuallyChoseEffort = false;
+      userManuallyChoseModel = false;
+      effortCheckedPaths.clear();
+    }
+
+    const s = loadWatchSession(newPath);
+    switchTraceSession(newPath);
+    switchStepRecoverySession(newPath);
+    sawServerActiveForCurrentConv = false;
+    remoteDoneConfirmStreak = 0;
+    watchState.pathname = newPath;
+    watchState.isConversationPage = isConversationPage(newPath);
+    watchState.isLeaderTab = acquireOrCheckLeader(newPath);
+    watchState.statusLabel = s.active ? 'RUNNING' : 'IDLE';
+    watchState.active = s.active;
+    watchState.hadSubstantiveRun = s.hadSubstantiveRun;
+    watchState.step = s.step;
+    watchState.refreshCount = s.refreshCount;
+    watchState.unchangedRefreshStreak = s.unchangedRefreshStreak;
+    watchState.lastRefreshContentHash = s.lastRefreshContentHash;
+    watchState.lastResponseCount = s.lastResponseCount;
+    watchState.lastPureLength = s.lastPureLength;
+    watchState.lastFastHealReloadTs = s.lastFastHealReloadTs;
+    watchState.totalClickedInRun = s.totalClickedInRun;
+    watchState.runStartedAt = s.runStartedAt;
+    watchState.lastRefreshAt = s.lastRefreshAt;
+    watchState.scrollPending = s.scrollPending;
+    watchState.deferredScrollUntilVisible = s.deferredScrollUntilVisible;
+
+    if (watchState.scrollPending && watchState.isConversationPage && watchState.active && watchState.statusLabel === 'RUNNING') {
+      startPostRefreshScroll();
+    } else if (watchState.scrollPending && (!watchState.active || watchState.statusLabel !== 'RUNNING')) {
+      stopScrollLoop(true);
+    }
+    scheduleEnsureDefaults(200);
+    evaluateWatchState();
+  }
+
+  function evaluateWatchState() {
+    if (location.pathname !== currentPath) {
+      handleRouteChange(location.pathname);
+      return;
+    }
+
+    watchState.isConversationPage = isConversationPage(currentPath);
+    watchState.isHydrated = isConversationHydrated();
+    watchState.isLeaderTab = acquireOrCheckLeader(currentPath);
+
+    inspectCurrentModeAndEffort();
+    const snap = inspectConversationContent();
+    const signals = detectRunningSignals(snap);
+    const blockers = detectHumanTakeoverBlockers();
+
+    watchState.detectedIssue = snap.detectedIssue;
+    watchState.runningSignals = signals;
+    watchState.humanBlockers = blockers;
+    watchState.isTaskRunning = signals.length > 0;
+
+    if (!watchState.isConversationPage) {
+      clearRefreshTimer();
+      renderBadgeText();
+      return;
+    }
+
+    const now = Date.now();
+
+    // 仅当页面已完成初始水合 (>25s) 且内容哈希相比上次刷新前真正发生了实质新增长时，才将退避步长归零；
+    // 修复旧版在每次 reload 水合期间因 pureAnswerLength 从 0 变大而误把 step 重置为 0 导致刷新过于频繁的问题
+    const pastInitialHydration = now - pageBootAt > 25000;
+    const isGenuineNewProgress =
+      pastInitialHydration &&
+      snap.contentHash !== watchState.lastRefreshContentHash &&
+      ((watchState.lastResponseCount > 0 && snap.responseCount > watchState.lastResponseCount) ||
+       (watchState.lastPureLength > 0 && snap.pureAnswerLength > watchState.lastPureLength + 60));
+    if (isGenuineNewProgress) {
+      if (watchState.step > 0 || watchState.unchangedRefreshStreak > 0) {
+        watchState.step = 0;
+        watchState.unchangedRefreshStreak = 0;
+        clearRefreshTimer();
+      }
+    }
+    if (pastInitialHydration || watchState.lastResponseCount === 0) {
+      watchState.lastResponseCount = snap.responseCount;
+      watchState.lastPureLength = snap.pureAnswerLength;
+    }
+
+    if (blockers.length > 0) {
+      watchState.statusLabel = 'NEEDS_HUMAN';
+      clearRefreshTimer();
+      emitLowNoiseNotification('NEEDS_HUMAN', snap, blockers.join(','));
+      updateGlobalTabRegistry('NEEDS_HUMAN', snap);
+      renderBadgeText();
+      return;
+    }
+
+    // 快刷自愈机制：后台 Tab 出现未水合的确认卡片占位符 (.attachment-container.action-card.pending) 或侧边栏显示需要输入但 DOM 尚未挂载确认按钮
+    const needsConfirmHydrationReload =
+      snap.hasUnhydratedConfirmCard ||
+      (snap.sidebarBadgeState === 'NEEDS_INPUT' &&
+        findConfirmButtons().length === 0 &&
+        (snap.hasPendingRequestNode || snap.lastRespIsConfirmOnly || snap.hasAnimatedFooter));
+
+    if (needsConfirmHydrationReload) {
+      if (unhydratedConfirmSinceTs === 0) {
+        unhydratedConfirmSinceTs = now;
+      } else if (
+        state.autoRefresh &&
+        watchState.isLeaderTab &&
+        now - unhydratedConfirmSinceTs >= UNHYDRATED_CONFIRM_FAST_RELOAD_MS &&
+        now - pageBootAt >= UNHYDRATED_RELOAD_COOLDOWN_MS &&
+        now - lastClickTs >= POST_CLICK_COOLDOWN_MS &&
+        now - (watchState.lastFastHealReloadTs || 0) >= UNHYDRATED_RELOAD_COOLDOWN_MS &&
+        !hasUnsentUserDraft() &&
+        !isForegroundReadingOrActive() &&
+        navigator.onLine !== false
+      ) {
+        console.log('[Gemini Auto-Confirm v1.2] fast-healing unhydrated confirmation card via reload');
+        watchState.active = true;
+        watchState.hadSubstantiveRun = true;
+        watchState.step = 0;
+        watchState.unchangedRefreshStreak = 0;
+        watchState.lastFastHealReloadTs = now;
+        watchState.refreshCount += 1;
+        watchState.lastRefreshAt = new Date().toISOString();
+        watchState.scrollPending = true;
+        watchState.deferredScrollUntilVisible = !!document.hidden;
+        saveWatchSession(currentPath, watchState);
+        location.reload();
+        return;
+      }
+    } else {
+      unhydratedConfirmSinceTs = 0;
+    }
+
+    if (snap.sidebarBadgeState === 'IN_PROGRESS' || snap.sidebarBadgeState === 'NEEDS_INPUT') {
+      sawServerActiveForCurrentConv = true;
+      remoteDoneConfirmStreak = 0;
+    }
+
+    const hasHardActiveLocalSignal =
+      signals.includes('stop-button') ||
+      signals.includes('pending-request') ||
+      signals.includes('pending-confirm') ||
+      signals.includes('unhydrated-confirm-card') ||
+      signals.includes('awaiting-first-response') ||
+      signals.includes('awaiting-next-response');
+
+    // v1.8 后台 Tab 实时完结感知（加固版）：存在本地活跃停止按钮或待点确认卡时，绝不因过期的侧边栏快照提前翻绿！
+    const sidebarIndicatesUnreadDone =
+      !hasHardActiveLocalSignal &&
+      snap.sidebarBadgeState === 'UNREAD_DONE' &&
+      (watchState.active || watchState.hadSubstantiveRun || sawServerActiveForCurrentConv || snap.pureAnswerLength >= 80);
+
+    const sidebarTransitionedToDoneInBg =
+      document.hidden &&
+      !hasHardActiveLocalSignal &&
+      !snap.thinkingIsActive &&
+      snap.planPillState !== 'IN_PROGRESS' &&
+      sawServerActiveForCurrentConv &&
+      snap.sidebarBadgeState === 'TASK_ITEM';
+
+    if (sidebarTransitionedToDoneInBg) {
+      const snapVer = remoteSidebarState.ts || Date.now();
+      if (snapVer !== (watchState.__lastDoneStreakTs || 0)) {
+        watchState.__lastDoneStreakTs = snapVer;
+        remoteDoneConfirmStreak += 1;
+      }
+    } else if (!sidebarIndicatesUnreadDone) {
+      remoteDoneConfirmStreak = 0;
+      watchState.__lastDoneStreakTs = 0;
+    }
+
+    // v1.8 后台僵尸动画穿透判定：仅限后台隐藏 Tab、无停止按钮、无未完成计划条 (planPillState !== 'IN_PROGRESS')、
+    // 侧边栏明确已变为 TASK_ITEM/UNREAD_DONE（或已有完成底栏）、正文 >=80 字且静默 >=15s
+    const onlyStaleBgAnimSignals =
+      document.hidden &&
+      !hasHardActiveLocalSignal &&
+      signals.length > 0 &&
+      signals.every((s) => s === 'aria-busy' || s === 'response-footer-animated') &&
+      !snap.thinkingIsActive &&
+      !snap.hasPendingRequestNode &&
+      !snap.hasUnhydratedConfirmCard &&
+      snap.planPillState !== 'IN_PROGRESS' &&
+      (snap.sidebarBadgeState === 'TASK_ITEM' || snap.sidebarBadgeState === 'UNREAD_DONE' || snap.hasCompletedFooter || snap.hasGoalFooter) &&
+      snap.pureAnswerLength >= 80 &&
+      snap.msSinceContentChange >= 15000;
+
+    if (sidebarIndicatesUnreadDone || (sidebarTransitionedToDoneInBg && remoteDoneConfirmStreak >= 2) || onlyStaleBgAnimSignals) {
+      const reason = sidebarIndicatesUnreadDone
+        ? '侧边栏未读完成信号 (UNREAD_DONE)'
+        : onlyStaleBgAnimSignals
+          ? '正文已定稿且无活跃信号 (穿透后台残留动画)'
+          : '前台侧边栏同步完成 (TASK_ITEM)';
+      const didRun = watchState.hadSubstantiveRun || watchState.active || sawServerActiveForCurrentConv;
+      watchState.active = false;
+      watchState.hadSubstantiveRun = false;
+      sawServerActiveForCurrentConv = false;
+      remoteDoneConfirmStreak = 0;
+      watchState.step = 0;
+      watchState.unchangedRefreshStreak = 0;
+      watchState.statusLabel = 'COMPLETED';
+      watchState.runningSignals = [];
+      watchState.isTaskRunning = false;
+      idleSinceTs = 0;
+      clearRefreshTimer();
+      recordTraceEvent('bg-complete', '✅ 后台实时感知任务完成', reason);
+      stopScrollLoop(true);
+      saveWatchSession(currentPath, watchState);
+      updateGlobalTabRegistry('COMPLETED', snap);
+      if (didRun) {
+        emitLowNoiseNotification('COMPLETED', snap, reason);
+      }
+      renderBadgeText();
+      return;
+    }
+
+    if (watchState.isTaskRunning) {
+      const wasCompletedOrIdle = !watchState.active || watchState.statusLabel === 'COMPLETED' || watchState.statusLabel === 'IDLE';
+      idleSinceTs = 0;
+      watchState.statusLabel = 'RUNNING';
+      if (!watchState.active) {
+        watchState.active = true;
+        watchState.hadSubstantiveRun = true;
+        watchState.step = 0;
+        watchState.unchangedRefreshStreak = 0;
+        watchState.runStartedAt = wasCompletedOrIdle ? new Date().toISOString() : (watchState.runStartedAt || new Date().toISOString());
+      } else {
+        watchState.hadSubstantiveRun = true;
+      }
+      if (snap.msSinceContentChange < 4000) {
+        maybeAutoFollowLatest('running-progress', false);
+      }
+      saveWatchSession(currentPath, watchState);
+      updateGlobalTabRegistry('RUNNING', snap);
+
+      evaluateStepStallRecovery(snap, signals);
+      if (state.autoRefresh && watchState.isLeaderTab && stepRecoveryState.phase === 'NONE') {
+        if (nextRefreshTs > 0 && now >= nextRefreshTs - 500) {
+          maybeTriggerRefresh();
+        } else {
+          scheduleExponentialRefresh();
+        }
+      }
+      renderBadgeText();
+      return;
+    }
+
+    if (stepRecoveryState.phase === 'POST_RELOAD_CHECK' || stepRecoveryState.phase === 'SEND_CONTINUE') {
+      evaluateStepStallRecovery(snap, signals);
+    }
+
+    if (watchState.active) {
+      const bootElapsed = now - pageBootAt;
+      if (bootElapsed < LOAD_GRACE_MS) {
+        if (state.autoRefresh && watchState.isLeaderTab) scheduleExponentialRefresh();
+        renderBadgeText();
+        return;
+      }
+      if (!watchState.isHydrated && bootElapsed < MAX_HYDRATION_WAIT_MS) {
+        if (state.autoRefresh && watchState.isLeaderTab) scheduleExponentialRefresh();
+        renderBadgeText();
+        return;
+      }
+
+      const trulyCompleted = isTrulyCompletedResponse(snap, signals);
+
+      // 若刚刚点击过确认按钮 (< 45s)、内容仍在变化 (< 25s)、或尚未满足真完成门禁（例如停留在中间确认轮或仅思考步骤），严禁触发 COMPLETED，继续维持后台刷新盯梢
+      if (
+        now - lastClickTs < POST_CLICK_DONE_GUARD_MS ||
+        snap.msSinceContentChange < CONTENT_QUIET_FOR_DONE_MS ||
+        snap.hasPendingWidgetInsideLast ||
+        !trulyCompleted
+      ) {
+        idleSinceTs = 0;
+        watchState.statusLabel = 'RUNNING';
+        if (state.autoRefresh && watchState.isLeaderTab) scheduleExponentialRefresh();
+        updateGlobalTabRegistry('RUNNING', snap);
+        renderBadgeText();
+        return;
+      }
+
+      const requiredStableMs =
+        defaultsState.currentConversationMode === 'TASK' && watchState.totalClickedInRun > 0 && !snap.hasGoalFooter
+          ? DONE_STABLE_NO_GOAL_FOOTER_MS
+          : DONE_STABLE_MS;
+
+      if (idleSinceTs === 0) {
+        idleSinceTs = now;
+        if (state.autoRefresh && watchState.isLeaderTab) scheduleExponentialRefresh();
+      } else if (now - idleSinceTs >= requiredStableMs) {
+        const didRun = watchState.hadSubstantiveRun;
+        watchState.active = false;
+        watchState.hadSubstantiveRun = false;
+        watchState.step = 0;
+        watchState.unchangedRefreshStreak = 0;
+        watchState.statusLabel = 'COMPLETED';
+        idleSinceTs = 0;
+        clearRefreshTimer();
+        stopScrollLoop(true);
+        saveWatchSession(currentPath, watchState);
+        updateGlobalTabRegistry('COMPLETED', snap);
+
+        if (didRun && trulyCompleted) {
+          emitLowNoiseNotification('COMPLETED', snap);
+        }
+      }
+    }
+
+    renderBadgeText();
+  }
+
+  // ==================== 8. 对外控制面与跨 Tab 同步 ====================
+
+  function broadcastConfigSync() {
+    try {
+      if (bc) {
+        bc.postMessage({
+          type: 'config-sync',
+          tabId,
+          enabled: state.enabled,
+          blockDanger: state.blockDanger,
+          autoRefresh: state.autoRefresh,
+          defaultHighEffort: state.defaultHighEffort,
+          defaultTaskMode: state.defaultTaskMode,
+          defaultNeonModel: state.defaultNeonModel,
+          autoFollowBottom: state.autoFollowBottom,
+          badgeVisible: state.badgeVisible,
+          tabIndicator: state.tabIndicator,
+          refreshConfig: state.refreshConfig,
+          notifyConfig: state.notifyConfig,
+        });
+      }
+    } catch {}
+  }
+
+  let heartbeatIntervalId = null;
+  let confirmPollIntervalId = null;
+  let observer = null;
+
+  const state = {
+    version: '1.10.0',
+    tabId,
+    enabled: loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED),
+    blockDanger: loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER),
+    autoRefresh: loadBool(STORAGE_KEY_AUTO_REFRESH, DEFAULT_AUTO_REFRESH),
+    defaultHighEffort: loadBool(STORAGE_KEY_DEFAULT_HIGH_EFFORT, DEFAULT_HIGH_EFFORT),
+    defaultTaskMode: loadBool(STORAGE_KEY_DEFAULT_TASK_MODE, DEFAULT_TASK_MODE),
+    defaultNeonModel: loadBool(STORAGE_KEY_DEFAULT_NEON_MODEL, DEFAULT_NEON_MODEL),
+    autoFollowBottom: loadBool(STORAGE_KEY_AUTO_FOLLOW_BOTTOM, DEFAULT_AUTO_FOLLOW_BOTTOM),
+    badgeVisible: loadBool(STORAGE_KEY_BADGE_VISIBLE, DEFAULT_BADGE_VISIBLE),
+    tabIndicator: loadBool(STORAGE_KEY_TAB_INDICATOR, DEFAULT_TAB_INDICATOR),
+    tracePanelOpen: loadBool(STORAGE_KEY_TRACE_PANEL_OPEN, DEFAULT_TRACE_PANEL_OPEN),
+    stepRecoveryConfig: loadStepRecoveryCfg(),
+    refreshConfig: loadRefreshCfg(),
+    notifyConfig: loadNotifyCfg(),
+    clickedCount: 0,
+    lastClickedAt: null,
+    lastClickedFingerprint: null,
+    dismissedNudgeCount: 0,
+    lastDismissedNudgeAt: null,
+    dismissWellbeingNudgesNow() {
+      return dismissWellbeingNudgesIfPresent();
+    },
+    defaults: defaultsState,
+    watch: watchState,
+    setTracePanelOpen(on) {
+      state.tracePanelOpen = !!on;
+      try {
+        localStorage.setItem(STORAGE_KEY_TRACE_PANEL_OPEN, state.tracePanelOpen ? '1' : '0');
+      } catch {}
+      renderTracePanel();
+      return state.tracePanelOpen;
+    },
+    setStepStallTimeoutSec(sec) {
+      const clamped = Math.max(120, Math.min(3600, Math.round(Number(sec) || DEFAULT_STEP_STALL_TIMEOUT_SEC)));
+      state.stepRecoveryConfig = { ...state.stepRecoveryConfig, timeoutSec: clamped };
+      try { localStorage.setItem(STORAGE_KEY_STEP_RECOVERY_CFG, JSON.stringify(state.stepRecoveryConfig)); } catch {}
+      renderTracePanel();
+      return state.stepRecoveryConfig;
+    },
+    setStepRecoveryEnabled(on) {
+      state.stepRecoveryConfig = { ...state.stepRecoveryConfig, enabled: !!on };
+      try { localStorage.setItem(STORAGE_KEY_STEP_RECOVERY_CFG, JSON.stringify(state.stepRecoveryConfig)); } catch {}
+      return state.stepRecoveryConfig;
+    },
+    getStepRecoveryState() {
+      const now = Date.now();
+      const elapsedSec = Math.max(0, Math.floor((now - (stepRecoveryState.lastProgressAt || now)) / 1000));
+      return {
+        config: { ...state.stepRecoveryConfig },
+        ...stepRecoveryState,
+        stepStalledSec: elapsedSec,
+        maxRecoveriesPerRun: MAX_STEP_RECOVERIES_PER_RUN,
+        hasActiveStopButton: !!findActiveStopButton(),
+        hasEditor: !!findChatEditorAndSendButton().editor,
+      };
+    },
+    getTraceStats() {
+      return computeTraceStatsSnapshot();
+    },
+    broadcastSidebarNow() {
+      broadcastSidebarSnapshotIfFresh(true);
+      return true;
+    },
+    __simulateRemoteSidebarForTest(badgeState) {
+      const cid = getCurrentConvId(currentPath);
+      if (!cid) return null;
+      remoteSidebarState.ts = Date.now();
+      remoteSidebarState.fromVisible = true;
+      remoteSidebarState.items = { [cid]: badgeState };
+      evaluateWatchState();
+      return state.getTabIndicatorState();
+    },
+    __simulateTickForTest(fakeDeltaMs) {
+      traceState.lastTickAt = Date.now() - Math.max(0, Number(fakeDeltaMs) || 0);
+      return computeTraceStatsSnapshot();
+    },
+    setTabIndicator(on) {
+      state.tabIndicator = !!on;
+      try {
+        localStorage.setItem(STORAGE_KEY_TAB_INDICATOR, state.tabIndicator ? '1' : '0');
+      } catch {}
+      broadcastConfigSync();
+      syncTabIndicator();
+      return state.tabIndicator;
+    },
+    refreshIndicatorNow() {
+      evaluateWatchState();
+      return state.getTabIndicatorState();
+    },
+    getTabIndicatorState() {
+      return {
+        enabled: state.tabIndicator,
+        statusKey: tabIndicatorRuntime.statusKey,
+        titlePrefix: tabIndicatorRuntime.titlePrefix,
+        title: document.title,
+        cleanTitle: stripTabPrefix(document.title),
+        faviconApplied: tabIndicatorRuntime.faviconApplied,
+        faviconError: tabIndicatorRuntime.faviconError,
+      };
+    },
+    setEnabled(on) {
+      state.enabled = !!on;
+      try {
+        localStorage.setItem(STORAGE_KEY_ENABLED, state.enabled ? '1' : '0');
+      } catch {}
+      if (state.enabled) scheduleEnsureDefaults(100);
+      broadcastConfigSync();
+      renderBadgeText();
+      return state.enabled;
+    },
+    setBlockDanger(on) {
+      state.blockDanger = !!on;
+      try {
+        localStorage.setItem(STORAGE_KEY_BLOCK_DANGER, state.blockDanger ? '1' : '0');
+      } catch {}
+      broadcastConfigSync();
+      return state.blockDanger;
+    },
+    setAutoRefresh(on) {
+      state.autoRefresh = !!on;
+      try {
+        localStorage.setItem(STORAGE_KEY_AUTO_REFRESH, state.autoRefresh ? '1' : '0');
+      } catch {}
+      if (!state.autoRefresh) clearRefreshTimer();
+      else evaluateWatchState();
+      broadcastConfigSync();
+      renderBadgeText();
+      return state.autoRefresh;
+    },
+    setDefaultHighEffort(on) {
+      state.defaultHighEffort = !!on;
+      try {
+        localStorage.setItem(STORAGE_KEY_DEFAULT_HIGH_EFFORT, state.defaultHighEffort ? '1' : '0');
+      } catch {}
+      if (state.defaultHighEffort) {
+        userManuallyChoseEffort = false;
+        effortCheckedPaths.clear();
+        scheduleEnsureDefaults(100);
+      }
+      broadcastConfigSync();
+      renderBadgeText();
+      return state.defaultHighEffort;
+    },
+    setDefaultTaskMode(on) {
+      state.defaultTaskMode = !!on;
+      try {
+        localStorage.setItem(STORAGE_KEY_DEFAULT_TASK_MODE, state.defaultTaskMode ? '1' : '0');
+      } catch {}
+      if (state.defaultTaskMode) {
+        userManuallyChoseChatMode = false;
+        autoTaskAppliedForCurrentZeroState = false;
+        scheduleEnsureDefaults(100);
+      }
+      broadcastConfigSync();
+      renderBadgeText();
+      return state.defaultTaskMode;
+    },
+    setDefaultNeonModel(on) {
+      state.defaultNeonModel = !!on;
+      try {
+        localStorage.setItem(STORAGE_KEY_DEFAULT_NEON_MODEL, state.defaultNeonModel ? '1' : '0');
+      } catch {}
+      if (state.defaultNeonModel) {
+        userManuallyChoseModel = false;
+        autoNeonAppliedForCurrentZeroState = false;
+        scheduleEnsureDefaults(100);
+      }
+      broadcastConfigSync();
+      renderBadgeText();
+      return state.defaultNeonModel;
+    },
+    setAutoFollowBottom(on) {
+      state.autoFollowBottom = !!on;
+      try {
+        localStorage.setItem(STORAGE_KEY_AUTO_FOLLOW_BOTTOM, state.autoFollowBottom ? '1' : '0');
+      } catch {}
+      if (state.autoFollowBottom) {
+        userPausedAutoFollow = false;
+        maybeAutoFollowLatest('toggle-on', true);
+      }
+      broadcastConfigSync();
+      renderBadgeText();
+      return state.autoFollowBottom;
+    },
+    scrollToLatestNow() {
+      userPausedAutoFollow = false;
+      const res = performScrollOnce();
+      if (!res.atBottom && watchState.isConversationPage && watchState.active && watchState.statusLabel === 'RUNNING') {
+        startPostRefreshScroll();
+      }
+      return res;
+    },
+    applyDefaultsNow() {
+      userManuallyChoseChatMode = false;
+      userManuallyChoseEffort = false;
+      userManuallyChoseModel = false;
+      autoTaskAppliedForCurrentZeroState = false;
+      autoNeonAppliedForCurrentZeroState = false;
+      effortCheckedPaths.clear();
+      ensureConversationDefaults();
+      return defaultsState;
+    },
+    setBadgeVisible(on) {
+      state.badgeVisible = !!on;
+      try {
+        localStorage.setItem(STORAGE_KEY_BADGE_VISIBLE, state.badgeVisible ? '1' : '0');
+      } catch {}
+      broadcastConfigSync();
+      renderBadgeText();
+      return state.badgeVisible;
+    },
+    setMinRefreshInterval(sec) {
+      const minSec = Math.max(60, Number(sec) || 120);
+      return state.setRefreshConfig({
+        minIntervalSec: minSec,
+        baseSec: Math.max(minSec, state.refreshConfig.baseSec || 180),
+      });
+    },
+    setRefreshConfig(partial) {
+      state.refreshConfig = sanitizeRefreshCfg({ ...state.refreshConfig, ...(partial || {}) });
+      try {
+        localStorage.setItem(STORAGE_KEY_REFRESH_CFG, JSON.stringify(state.refreshConfig));
+      } catch {}
+      if (watchState.active) {
+        clearRefreshTimer();
+        scheduleExponentialRefresh();
+      }
+      broadcastConfigSync();
+      return state.refreshConfig;
+    },
+    setNotifyConfig(partial) {
+      state.notifyConfig = sanitizeNotifyCfg({ ...state.notifyConfig, ...(partial || {}) });
+      try {
+        localStorage.setItem(STORAGE_KEY_NOTIFY_CFG, JSON.stringify(state.notifyConfig));
+      } catch {}
+      broadcastConfigSync();
+      return state.notifyConfig;
+    },
+    getAllTabsRegistry() {
+      try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY_TAB_REGISTRY) || '{}');
+      } catch {
+        return {};
+      }
+    },
+    getEventQueue() {
+      try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY_EVENT_QUEUE) || '[]');
+      } catch {
+        return [];
+      }
+    },
+    getSidebarTasks() {
+      return scanSidebarTaskList();
+    },
+    markEventReported(eventId) {
+      try {
+        const q = JSON.parse(localStorage.getItem(STORAGE_KEY_EVENT_QUEUE) || '[]');
+        let changed = false;
+        for (const ev of q) {
+          if (ev && (ev.id === eventId || eventId === '*')) {
+            ev.reportedExternal = true;
+            changed = true;
+          }
+        }
+        if (changed) localStorage.setItem(STORAGE_KEY_EVENT_QUEUE, JSON.stringify(q));
+        return changed;
+      } catch {
+        return false;
+      }
+    },
+    resetCircuitBreaker() {
+      circuitBreakerTripped = false;
+      circuitBreakerReason = '';
+      recentClickTimestamps.length = 0;
+      unverifiedClickedFingerprints.clear();
+      evaluateWatchState();
+      return { circuitBreakerTripped, circuitBreakerReason };
+    },
+    resetBackoff() {
+      watchState.step = 0;
+      watchState.refreshCount = 0;
+      watchState.unchangedRefreshStreak = 0;
+      clearRefreshTimer();
+      saveWatchSession(currentPath, watchState);
+      evaluateWatchState();
+      return watchState;
+    },
+    scrollToLatest() {
+      return performScrollOnce();
+    },
+    __teardown() {
+      instanceDisposed = true;
+      cancelPendingStepRecoveryTimers('teardown');
+      releaseLeaderIfOwned(currentPath);
+      clearRefreshTimer();
+      stopScrollLoop(false);
+      if (scanTimer) {
+        clearTimeout(scanTimer);
+        scanTimer = null;
+      }
+      if (trailingBgEvalTimer) {
+        clearTimeout(trailingBgEvalTimer);
+        trailingBgEvalTimer = null;
+      }
+      if (modeDefaultsTimer) clearTimeout(modeDefaultsTimer);
+      if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
+      if (confirmPollIntervalId) clearInterval(confirmPollIntervalId);
+      if (traceTickIntervalId) clearInterval(traceTickIntervalId);
+      if (observer) observer.disconnect();
+      if (titleObserver) {
+        titleObserver.disconnect();
+        titleObserver = null;
+      }
+      restoreTabIndicator();
+      document.removeEventListener('click', onDocumentUserClickCapture, true);
+      window.removeEventListener('wheel', onGlobalWheelForAutoFollow, true);
+      window.removeEventListener('storage', onWindowStorage);
+      window.removeEventListener('beforeunload', onWindowBeforeUnload);
+      window.removeEventListener('popstate', onWindowPopState);
+      window.removeEventListener('online', onWindowOnline);
+      window.removeEventListener('pageshow', onWindowPageShow);
+      window.removeEventListener('offline', onWindowOffline);
+      document.removeEventListener('visibilitychange', onDocVisibilityChange);
+      document.removeEventListener('freeze', onDocFreeze);
+      document.removeEventListener('resume', onDocResume);
+      try {
+        if (origHistoryPushState && history.pushState === wrappedPushState) history.pushState = origHistoryPushState;
+        if (origHistoryReplaceState && history.replaceState === wrappedReplaceState) history.replaceState = origHistoryReplaceState;
+      } catch {}
+      if (badgeRoot && badgeRoot.isConnected) badgeRoot.remove();
+      if (tracePanelRoot && tracePanelRoot.isConnected) tracePanelRoot.remove();
+      if (bc) {
+        try {
+          bc.close();
+        } catch {}
+      }
+    },
+    getStatus() {
+      inspectCurrentModeAndEffort();
+      const snap = inspectConversationContent();
+      return {
+        version: state.version,
+        tabId: state.tabId,
+        enabled: state.enabled,
+        blockDanger: state.blockDanger,
+        autoRefresh: state.autoRefresh,
+        defaultHighEffort: state.defaultHighEffort,
+        defaultTaskMode: state.defaultTaskMode,
+        badgeVisible: state.badgeVisible,
+        tabIndicator: state.tabIndicator,
+        tabIndicatorState: state.getTabIndicatorState(),
+        tracePanelOpen: state.tracePanelOpen,
+        traceStats: state.getTraceStats(),
+        stepRecovery: state.getStepRecoveryState(),
+        refreshConfig: { ...state.refreshConfig },
+        notifyConfig: { ...state.notifyConfig },
+        clickedCount: state.clickedCount,
+        lastClickedAt: state.lastClickedAt,
+        dismissedNudgeCount: state.dismissedNudgeCount,
+        lastDismissedNudgeAt: state.lastDismissedNudgeAt,
+        defaults: { ...defaultsState },
+        contentSnapshot: snap,
+        watch: {
+          ...watchState,
+          runningSignals: [...watchState.runningSignals],
+          humanBlockers: [...watchState.humanBlockers],
+        },
+      };
+    },
+  };
+
+  let instanceDisposed = false;
+  let origHistoryPushState = null;
+  let origHistoryReplaceState = null;
+  let wrappedPushState = null;
+  let wrappedReplaceState = null;
+  let trailingBgEvalTimer = null;
+
+  window.__geminiAutoConfirm = state;
+
+  function onWindowStorage(e) {
+    if (instanceDisposed || !e || !e.key) return;
+    if (e.key === STORAGE_KEY_ENABLED) state.enabled = loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED);
+    else if (e.key === STORAGE_KEY_BLOCK_DANGER) state.blockDanger = loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER);
+    else if (e.key === STORAGE_KEY_DEFAULT_HIGH_EFFORT) state.defaultHighEffort = loadBool(STORAGE_KEY_DEFAULT_HIGH_EFFORT, DEFAULT_HIGH_EFFORT);
+    else if (e.key === STORAGE_KEY_DEFAULT_TASK_MODE) state.defaultTaskMode = loadBool(STORAGE_KEY_DEFAULT_TASK_MODE, DEFAULT_TASK_MODE);
+    else if (e.key === STORAGE_KEY_DEFAULT_NEON_MODEL) state.defaultNeonModel = loadBool(STORAGE_KEY_DEFAULT_NEON_MODEL, DEFAULT_NEON_MODEL);
+    else if (e.key === STORAGE_KEY_AUTO_FOLLOW_BOTTOM) state.autoFollowBottom = loadBool(STORAGE_KEY_AUTO_FOLLOW_BOTTOM, DEFAULT_AUTO_FOLLOW_BOTTOM);
+    else if (e.key === STORAGE_KEY_BADGE_VISIBLE) state.badgeVisible = loadBool(STORAGE_KEY_BADGE_VISIBLE, DEFAULT_BADGE_VISIBLE);
+    else if (e.key === STORAGE_KEY_TAB_INDICATOR) state.tabIndicator = loadBool(STORAGE_KEY_TAB_INDICATOR, DEFAULT_TAB_INDICATOR);
+    else if (e.key === STORAGE_KEY_STEP_RECOVERY_CFG) state.stepRecoveryConfig = loadStepRecoveryCfg();
+    else if (e.key === STORAGE_KEY_AUTO_REFRESH) {
+      state.autoRefresh = loadBool(STORAGE_KEY_AUTO_REFRESH, DEFAULT_AUTO_REFRESH);
+      if (!state.autoRefresh) clearRefreshTimer();
+      else evaluateWatchState();
+    } else if (e.key === STORAGE_KEY_REFRESH_CFG) {
+      state.refreshConfig = loadRefreshCfg();
+    } else if (e.key === STORAGE_KEY_NOTIFY_CFG) {
+      state.notifyConfig = loadNotifyCfg();
+    }
+    renderBadgeText();
+  }
+  window.addEventListener('storage', onWindowStorage);
+
+  if (bc) {
+    bc.addEventListener('message', (ev) => {
+      if (instanceDisposed) return;
+      const msg = ev?.data;
+      if (!msg || msg.tabId === tabId) return;
+      if (msg.type === 'config-sync') {
+        state.enabled = !!msg.enabled;
+        state.blockDanger = !!msg.blockDanger;
+        state.autoRefresh = !!msg.autoRefresh;
+        if (msg.defaultHighEffort !== undefined) state.defaultHighEffort = !!msg.defaultHighEffort;
+        if (msg.defaultTaskMode !== undefined) state.defaultTaskMode = !!msg.defaultTaskMode;
+        state.badgeVisible = !!msg.badgeVisible;
+        if (msg.tabIndicator !== undefined) state.tabIndicator = !!msg.tabIndicator;
+        state.refreshConfig = sanitizeRefreshCfg(msg.refreshConfig);
+        state.notifyConfig = sanitizeNotifyCfg(msg.notifyConfig);
+        if (!state.autoRefresh) clearRefreshTimer();
+        else evaluateWatchState();
+        renderBadgeText();
+      } else if (msg.type === 'sidebar-snapshot' && msg.items && typeof msg.items === 'object') {
+        const msgTs = Number(msg.ts) || 0;
+        if (msgTs >= remoteSidebarState.ts && (msg.fromVisible || !remoteSidebarState.fromVisible || Date.now() - remoteSidebarState.ts > 20000)) {
+          remoteSidebarState.ts = msgTs || Date.now();
+          remoteSidebarState.fromVisible = !!msg.fromVisible;
+          remoteSidebarState.items = msg.items;
+          const myConvId = getCurrentConvId(currentPath);
+          if (myConvId && Object.prototype.hasOwnProperty.call(msg.items, myConvId)) {
+            const st = msg.items[myConvId];
+            if (st === 'UNREAD_DONE' || st === 'NEEDS_INPUT' || st === 'TASK_ITEM' || st === 'IN_PROGRESS') {
+              evaluateWatchState();
+              if (st === 'NEEDS_INPUT') scheduleScan();
+            }
+          }
+        }
+      }
+    });
+  }
+
+  function onWindowBeforeUnload() {
+    saveTraceSession();
+    saveStepRecoverySession();
+    releaseLeaderIfOwned(currentPath);
+  }
+  window.addEventListener('beforeunload', onWindowBeforeUnload);
+
+  // v1.10: Action Ledger 多信号确认派发 + queued/running/dirty 分层防重入 Reconcile 调度器
+  let scanTimer = null;
+  let lastStreamMutationTs = 0;
+
+  function runConfirmDispatchPass() {
+    dismissWellbeingNudgesIfPresent();
+    watchState.isLeaderTab = acquireOrCheckLeader(currentPath);
+    if (!state.enabled || !watchState.isLeaderTab || circuitBreakerTripped) return;
+
+    for (const { card, btn, fp } of findConfirmButtons()) {
+      if (isFingerprintRecentlyClicked(fp)) continue;
+      const nowTs = Date.now();
+      while (recentClickTimestamps.length > 0 && nowTs - recentClickTimestamps[0] > CLICK_STORM_WINDOW_MS) {
+        recentClickTimestamps.shift();
+      }
+      if (recentClickTimestamps.length >= CLICK_STORM_MAX_COUNT || watchState.totalClickedInRun >= MAX_CLICKS_PER_RUN) {
+        circuitBreakerTripped = true;
+        circuitBreakerReason = recentClickTimestamps.length >= CLICK_STORM_MAX_COUNT
+          ? `30s内连续触发${recentClickTimestamps.length}次点击`
+          : `单次任务累计点击达上限${MAX_CLICKS_PER_RUN}次`;
+        console.warn('[Gemini Auto-Confirm v1.10] Circuit breaker tripped:', circuitBreakerReason);
+        break;
+      }
+
+      // 写入 pending 态（非幂等动作在观测窗口及超时 unknown 后均严禁盲目重复派发）
+      setLedgerEntry(fp, 'pending', INFLIGHT_CLICK_DEBOUNCE_MS + 5000, 'confirm_card');
+      inflightClickTimestamps.set(fp, nowTs);
+      handledNodes.add(btn);
+      lastClickTs = nowTs;
+      watchState.hadSubstantiveRun = true;
+      watchState.active = true;
+      watchState.statusLabel = 'RUNNING';
+      idleSinceTs = 0;
+      unhydratedConfirmSinceTs = 0;
+      saveWatchSession(currentPath, watchState);
+      console.log('[Gemini Auto-Confirm v1.10] dispatching single click:', (extractCleanButtonText(btn) || '').trim(), 'fp=', fp);
+      dispatchRobustClick(btn, { fallbackPointer: false });
+
+      const verifyDeadline = nowTs + 4000;
+      const pollConfirmVerify = () => {
+        if (instanceDisposed) return;
+        try {
+          const btnDisabled = !btn.isConnected || !!btn.disabled || btn.getAttribute('aria-disabled') === 'true';
+          const cardBusy = !!(card && card.isConnected && (card.getAttribute('aria-busy') === 'true' || card.querySelector('mat-progress-spinner, .thinking-dots-animation')));
+          const cardDetachedAndRunning = (!card || !card.isConnected) && (!!findActiveStopButton() || detectRunningSignals().length > 0);
+          const confirmed = (btn.isConnected && btnDisabled) || cardBusy || cardDetachedAndRunning || (!btn.isConnected && !isElementVisible(btn));
+
+          if (confirmed) {
+            unverifiedClickedFingerprints.delete(fp);
+            inflightClickTimestamps.delete(fp);
+            setLedgerEntry(fp, 'confirmed', CLICK_LOCK_TTL_MS, 'confirm_card');
+            recentClickTimestamps.push(Date.now());
+            recordTraceEvent('confirm-click', '⚡ 自动确认成功', (extractCleanButtonText(btn) || '确认').slice(0, 24));
+            state.clickedCount += 1;
+            state.lastClickedAt = new Date().toISOString();
+            state.lastClickedFingerprint = fp;
+            watchState.totalClickedInRun += 1;
+            watchState.step = 0;
+            watchState.unchangedRefreshStreak = 0;
+            clearRefreshTimer();
+            saveWatchSession(currentPath, watchState);
+            renderBadgeText();
+            return;
+          }
+          if (Date.now() < verifyDeadline) {
+            setTimeout(pollConfirmVerify, 400);
+            return;
+          }
+          // 超时未观测到明确成功信号 -> 转 unknown 长锁，严禁对非幂等工具确认卡盲目重复提交
+          inflightClickTimestamps.delete(fp);
+          setLedgerEntry(fp, 'unknown', CLICK_LOCK_TTL_MS, 'confirm_card');
+          recordTraceEvent('confirm-click', '⚠️ 确认结果未知（已防重锁）', (extractCleanButtonText(btn) || '确认').slice(0, 24));
+          renderBadgeText();
+        } catch {}
+      };
+      setTimeout(pollConfirmVerify, 400);
+    }
+  }
+
+  const reconciler = {
+    queued: false,
+    running: false,
+    dirtyLevel: 0,
+    lastRunAt: 0,
+    lastEvalAt: 0,
+
+    request(level = 2) {
+      if (instanceDisposed || level <= 0) return;
+      this.dirtyLevel = Math.max(this.dirtyLevel, level);
+      if (this.running) return;
+      const now = Date.now();
+      const minGap = document.hidden
+        ? (this.dirtyLevel >= 3 ? 400 : 1800)
+        : (this.dirtyLevel >= 3 ? 120 : this.dirtyLevel === 2 ? 450 : 1800);
+      const remaining = Math.max(0, minGap - (now - this.lastRunAt));
+
+      if (this.queued) {
+        if (this.dirtyLevel >= 3 && remaining < 200 && scanTimer) {
+          clearTimeout(scanTimer);
+          scanTimer = null;
+          this.queued = false;
+        } else {
+          return;
+        }
+      }
+      this.queued = true;
+      scanTimer = setTimeout(() => {
+        scanTimer = null;
+        this.queued = false;
+        this.flush();
+      }, remaining);
+    },
+
+    flush() {
+      if (instanceDisposed || this.running) return;
+      const level = this.dirtyLevel;
+      this.dirtyLevel = 0;
+      this.running = true;
+      const now = Date.now();
+      this.lastRunAt = now;
+      try {
+        runConfirmDispatchPass();
+        if (level >= 2 || now - this.lastEvalAt >= 1500) {
+          this.lastEvalAt = now;
+          ensureConversationDefaults();
+          evaluateWatchState();
+        }
+        if (document.hidden) {
+          broadcastSidebarSnapshotIfFresh(false);
+        }
+      } finally {
+        this.running = false;
+        if (this.dirtyLevel > 0 && !instanceDisposed) {
+          queueMicrotask(() => this.request(this.dirtyLevel));
+        }
+      }
+    },
+  };
+
+  function scheduleScan(level = 3) {
+    reconciler.request(level);
+  }
+
+  function onWindowPopState() {
+    if (!instanceDisposed) handleRouteChange(location.pathname);
+  }
+  try {
+    origHistoryPushState = history.pushState;
+    origHistoryReplaceState = history.replaceState;
+    wrappedPushState = function (...args) {
+      const r = origHistoryPushState.apply(this, args);
+      setTimeout(() => { if (!instanceDisposed) handleRouteChange(location.pathname); }, 50);
+      return r;
+    };
+    wrappedReplaceState = function (...args) {
+      const r = origHistoryReplaceState.apply(this, args);
+      setTimeout(() => { if (!instanceDisposed) handleRouteChange(location.pathname); }, 50);
+      return r;
+    };
+    history.pushState = wrappedPushState;
+    history.replaceState = wrappedReplaceState;
+    window.addEventListener('popstate', onWindowPopState);
+  } catch {}
+
+  function onPageLifecycleWake(source) {
+    if (instanceDisposed) return;
+    accumulateTraceDurations(getEffectiveTabStatusKey());
+    if (source === 'resume' || source === 'online' || source === 'bfcache' || source === 'visible') {
+      wakeReloadGraceUntilTs = Math.max(wakeReloadGraceUntilTs, Date.now() + WAKE_RELOAD_GRACE_MS);
+      if (source !== 'visible') {
+        recordTraceEvent('lifecycle', source === 'resume' ? '🌅 标签页从冻结恢复' : source === 'bfcache' ? '🔄 页面从缓存恢复' : '🌐 网络恢复在线', '缓冲 8s 巡检');
+      }
+    }
+    scheduleScan(3);
+  }
+
+  function onDocVisibilityChange() {
+    if (instanceDisposed) return;
+    accumulateTraceDurations(getEffectiveTabStatusKey());
+    if (!document.hidden) {
+      const isActivelyRunning = watchState.active && watchState.statusLabel === 'RUNNING';
+      if (
+        watchState.isConversationPage &&
+        isActivelyRunning &&
+        (watchState.scrollPending || watchState.deferredScrollUntilVisible || (state.autoFollowBottom && !userPausedAutoFollow && getScrollerDistanceFromBottom() > 160))
+      ) {
+        startPostRefreshScroll();
+      } else if (!isActivelyRunning && (watchState.scrollPending || watchState.deferredScrollUntilVisible)) {
+        stopScrollLoop(true);
+      }
+      ensureConversationDefaults();
+      onPageLifecycleWake('visible');
+    } else {
+      saveTraceSession();
+    }
+  }
+  function onDocFreeze() {
+    if (instanceDisposed) return;
+    recordTraceEvent('lifecycle', '❄️ 标签页进入冻结', '');
+    saveTraceSession();
+  }
+  function onDocResume() { onPageLifecycleWake('resume'); }
+  function onWindowOnline() { onPageLifecycleWake('online'); }
+
+  function onWindowPageShow(e) { if (e && e.persisted) onPageLifecycleWake('bfcache'); }
+  function onWindowOffline() {
+    clearRefreshTimer();
+    cancelPendingStepRecoveryTimers('offline');
+  }
+  document.addEventListener('visibilitychange', onDocVisibilityChange);
+  document.addEventListener('freeze', onDocFreeze);
+  document.addEventListener('resume', onDocResume);
+  window.addEventListener('online', onWindowOnline);
+  window.addEventListener('pageshow', onWindowPageShow);
+  window.addEventListener('offline', onWindowOffline);
+
+  function toElementNode(node) {
+    if (!node) return null;
+    return node.nodeType === 1 ? node : node.parentElement;
+  }
+
+  function isOwnUiNode(node) {
+    const el = toElementNode(node);
+    if (!el) return false;
+    if (badgeRoot && badgeRoot.contains(el)) return true;
+    if (tracePanelRoot && tracePanelRoot.contains(el)) return true;
+    if (document.head && document.head.contains(el)) return true;
+    return false;
+  }
+
+  const URGENT_NODE_SELECTOR = [
+    'remy-confirmation-card-v2', 'remy-confirmation-card', 'tool-confirmation-card',
+    'confirmation-card', 'mcp-consent-card', 'actuation-consent-card',
+    'agentic-confirmation-widget', '.attachment-container.action-card',
+    'digital-wellbeing-nudge', 'mat-dialog-container',
+    'button.stop', 'button[aria-label*="停止"]', 'button[aria-label*="Stop"]'
+  ].join(',');
+
+  const STATE_NODE_SELECTOR = [
+    'model-response', 'user-query', 'pending-request', 'pending-response',
+    'remy-goal-status-badge', 'remy-goal-status-footer', '.response-footer',
+    'spark-thinking-steps', '.thinking-header', 'model-thoughts',
+    '.thinking-dots-animation', 'message-actions', 'input-area-v2',
+    'gem-segmented-button-row', 'bard-mode-switcher'
+  ].join(',');
+
+  const CONFIRM_PROMPT_TEXT_RE = /您确定要继续执行此操作吗|Are you sure you want to continue/i;
+
+  // v1.10: 分层变更过滤（0=忽略, 1=流式慢通道, 2=状态变更, 3=紧急确认卡/弹窗/Stop）
+  function classifyMutation(record) {
+    if (!record || isOwnUiNode(record.target)) return 0;
+    const el = toElementNode(record.target);
+    if (!el) return 0;
+
+    if (record.type === 'childList') {
+      const scanList = (list) => {
+        let lvl = 0;
+        for (let i = 0; i < list.length; i++) {
+          const n = list[i];
+          if (isOwnUiNode(n)) continue;
+          if (n.nodeType === 1) {
+            if ((n.matches && n.matches(URGENT_NODE_SELECTOR)) || (n.querySelector && n.querySelector(URGENT_NODE_SELECTOR))) return 3;
+            if ((n.matches && n.matches(STATE_NODE_SELECTOR)) || (n.querySelector && n.querySelector(STATE_NODE_SELECTOR))) lvl = Math.max(lvl, 2);
+          } else if (n.nodeType === 3 && CONFIRM_PROMPT_TEXT_RE.test(n.nodeValue || '')) {
+            return 3;
+          }
+        }
+        return lvl;
+      };
+      const addedLvl = scanList(record.addedNodes);
+      if (addedLvl === 3) return 3;
+      const removedLvl = scanList(record.removedNodes);
+      const maxChildLvl = Math.max(addedLvl, removedLvl);
+      if (maxChildLvl > 0) return maxChildLvl;
+      if (el.closest && el.closest(URGENT_NODE_SELECTOR)) return 3;
+      if (el.closest && el.closest(STATE_NODE_SELECTOR)) return 1;
+      return 0;
+    }
+
+    if (record.type === 'attributes') {
+      if (el.closest && el.closest(URGENT_NODE_SELECTOR)) return 3;
+      if (record.attributeName === 'class') {
+        return (el.matches && el.matches(STATE_NODE_SELECTOR)) || (el.closest && el.closest('remy-goal-status-badge, .response-footer, .thinking-header, model-thoughts')) ? 2 : 0;
+      }
+      return (el.matches && el.matches('button, [role="button"], [aria-busy]')) || (el.closest && el.closest(STATE_NODE_SELECTOR)) ? 2 : 0;
+    }
+
+    if (record.type === 'characterData') {
+      const txt = record.target.nodeValue || '';
+      if ((el.closest && el.closest(URGENT_NODE_SELECTOR)) || CONFIRM_PROMPT_TEXT_RE.test(txt)) return 3;
+      if (el.closest && el.closest('.thinking-header, model-thoughts, remy-goal-status-badge, remy-goal-status-footer, p.pending, span.pending')) return 2;
+      if (el.closest && el.closest('model-response, .markdown-main-panel')) {
+        lastStreamMutationTs = Date.now();
+        return 1;
+      }
+      return 0;
+    }
+    return 0;
+  }
+
+  observer = new MutationObserver((mutations) => {
+    if (instanceDisposed) return;
+    let maxLevel = 0;
+    for (let i = 0; i < mutations.length; i++) {
+      const lvl = classifyMutation(mutations[i]);
+      if (lvl > maxLevel) maxLevel = lvl;
+      if (maxLevel === 3) break;
+    }
+    if (maxLevel > 0) {
+      reconciler.request(maxLevel);
+    }
+  });
+  observer.observe(document.body || document.documentElement, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ['disabled', 'aria-disabled', 'aria-busy', 'aria-pressed', 'aria-checked', 'aria-selected', 'class', 'hidden'],
+  });
+
+  confirmPollIntervalId = setInterval(() => {
+    if (!instanceDisposed && state.enabled) {
+      scheduleScan();
+    }
+  }, FAST_CONFIRM_POLL_MS);
+
+  heartbeatIntervalId = setInterval(() => {
+    if (instanceDisposed) return;
+    dismissWellbeingNudgesIfPresent();
+    ensureConversationDefaults();
+    evaluateWatchState();
+    broadcastSidebarSnapshotIfFresh(false);
+  }, HEARTBEAT_MS);
+
+  traceTickIntervalId = setInterval(() => {
+    if (instanceDisposed || document.hidden) return;
+    if (watchState.active || watchState.statusLabel === 'RUNNING' || watchState.statusLabel === 'NEEDS_HUMAN' || state.tracePanelOpen) {
+      renderBadgeText();
+    }
+  }, 1000);
+
+  if (watchState.scrollPending && watchState.isConversationPage && watchState.active && watchState.statusLabel === 'RUNNING') {
+    startPostRefreshScroll();
+  } else if (watchState.scrollPending && (!watchState.active || watchState.statusLabel !== 'RUNNING')) {
+    stopScrollLoop(true);
+  }
+
+  ensureTitleObserver();
+  evaluateWatchState();
+  scheduleScan();
+})();
