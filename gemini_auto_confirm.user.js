@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Confirm (Tasks / MCP)
 // @namespace    https://gemini.google.com/
-// @version      1.12.0
-// @description  Full-Auto Gemini Web Task Mode assistant (v1.12): Swarm unmount-stable node fingerprints, background-throttle-proof queue drain, <action-card> & remy-subagents-status-row auto-expand, full pointer+mouse dispatch, route-safe lifecycle & scoped verification
+// @version      1.13.0
+// @description  Full-Auto Gemini Web Task/Chat assistant (v1.13): Configurable default Mode (Task/Chat/Keep), Model (Neon/Carbon/Helium/Argon/Auto/Custom + live discovery) & Thinking Effort (High/Medium/Low/Keep), Swarm unmount-stable auto-confirm & route-safe lifecycle
 // @match        https://gemini.google.com/*
 // @grant        none
 // @run-at       document-idle
@@ -28,6 +28,8 @@
   const STORAGE_KEY_DEFAULT_HIGH_EFFORT = 'gemini_auto_confirm_default_high_effort';
   const STORAGE_KEY_DEFAULT_TASK_MODE = 'gemini_auto_confirm_default_task_mode';
   const STORAGE_KEY_DEFAULT_NEON_MODEL = 'gemini_auto_confirm_default_neon_model_v19';
+  const STORAGE_KEY_DEFAULTS_CFG = 'gemini_auto_confirm_defaults_cfg_v113';
+  const STORAGE_KEY_DISCOVERED_MODELS = 'gemini_auto_confirm_discovered_models_v113';
   const STORAGE_KEY_AUTO_FOLLOW_BOTTOM = 'gemini_auto_confirm_auto_follow_bottom_v19';
   const STORAGE_KEY_REFRESH_CFG = 'gemini_auto_confirm_refresh_cfg_v12';
   const STORAGE_KEY_NOTIFY_CFG = 'gemini_auto_confirm_notify_cfg';
@@ -62,6 +64,92 @@
   const DEFAULT_HIGH_EFFORT = true;
   const DEFAULT_TASK_MODE = true;
   const DEFAULT_NEON_MODEL = true;
+  const DEFAULT_MODE_CHOICE = 'task';     // 'task' | 'chat' | 'keep'
+  const DEFAULT_MODEL_CHOICE = 'neon';    // 'neon' | 'carbon' | 'helium' | 'argon' | 'auto' | 'pro' | 'flash' | 'thinking' | 'keep' | 'id:<modeId>' | 'text:<kw>'
+  const DEFAULT_EFFORT_CHOICE = 'high';   // 'high' | 'medium' | 'low' | 'keep'
+
+  const BUILTIN_MODE_OPTIONS = [
+    { value: 'task', label: '任务 (Task)', shortLabel: 'Task' },
+    { value: 'chat', label: '对话 (Chat)', shortLabel: 'Chat' },
+    { value: 'keep', label: '保持默认 (不切)', shortLabel: '默认' },
+  ];
+
+  const BUILTIN_MODEL_SPECS = {
+    neon: {
+      id: 'neon',
+      label: 'Neon',
+      optionLabel: 'Neon (深入分析)',
+      modeId: '797f3d0293f288ad',
+      re: /\bNeon\b|更深入的分析/i,
+      btnRe: /\bNeon\b/i,
+    },
+    carbon: {
+      id: 'carbon',
+      label: 'Carbon',
+      optionLabel: 'Carbon (复杂工作)',
+      modeId: '95a4c0abcba24364',
+      re: /\bCarbon\b|代码和复杂工作|Most complex work/i,
+      btnRe: /\bCarbon\b/i,
+    },
+    helium: {
+      id: 'helium',
+      label: 'Helium',
+      optionLabel: 'Helium (日常快速)',
+      modeId: '56fdd199312815e2',
+      re: /\b(?:Helium|Hydrogen)\b|日常帮助|Everyday help/i,
+      btnRe: /\b(?:Helium|Hydrogen)\b/i,
+    },
+    argon: {
+      id: 'argon',
+      label: 'Argon',
+      optionLabel: 'Argon (复杂任务)',
+      modeId: '',
+      re: /\bArgon\b|复杂任务|Complex tasks/i,
+      btnRe: /\bArgon\b/i,
+    },
+    auto: {
+      id: 'auto',
+      label: 'Auto',
+      optionLabel: '自动 / Auto (仅对话)',
+      modeId: '1d44b34bcaa1c04d',
+      re: /^(?:Auto|自动)(?:\b|\s|$)|根据需求调整/i,
+      btnRe: /^(?:Auto|自动)$/i,
+      chatOnly: true,
+    },
+    pro: {
+      id: 'pro',
+      label: 'Pro',
+      optionLabel: 'Pro',
+      modeId: '',
+      re: /\bPro\b/i,
+      btnRe: /\bPro\b/i,
+    },
+    flash: {
+      id: 'flash',
+      label: 'Flash',
+      optionLabel: 'Flash',
+      modeId: '',
+      re: /\bFlash\b/i,
+      btnRe: /\bFlash\b/i,
+    },
+    thinking: {
+      id: 'thinking',
+      label: 'Thinking',
+      optionLabel: 'Thinking (思考)',
+      modeId: '',
+      re: /\bThinking\b/i,
+      btnRe: /\bThinking\b/i,
+    },
+  };
+
+  const BUILTIN_MODEL_ORDER = ['neon', 'carbon', 'helium', 'argon', 'auto', 'pro', 'flash', 'thinking'];
+
+  const BUILTIN_EFFORT_OPTIONS = [
+    { value: 'high', label: '高 (High)', shortLabel: '高', metaCode: 2 },
+    { value: 'medium', label: '中 (Medium)', shortLabel: '中', metaCode: 4 },
+    { value: 'low', label: '低 (Low)', shortLabel: '低', metaCode: 1 },
+    { value: 'keep', label: '保持默认 (不切)', shortLabel: '默认', metaCode: 0 },
+  ];
   const DEFAULT_AUTO_FOLLOW_BOTTOM = true;
   const DEFAULT_BADGE_VISIBLE = true;
 
@@ -155,11 +243,17 @@
   const pageBootAt = Date.now();
   let zeroStateEnteredAt = pageBootAt;
 
+  function isOwnUiEventTarget(t) {
+    if (!t || typeof t.closest !== 'function') return false;
+    return !!t.closest('#gemini-auto-confirm-badge-v06, #gemini-auto-confirm-trace-panel-v15');
+  }
+
   function markUserInteraction() {
     lastUserInteractionTs = Date.now();
   }
   function markEditorTypingIfApplicable(e) {
     if (!e || !e.isTrusted) return;
+    if (isOwnUiEventTarget(e.target)) return;
     if (e.type === 'keydown') {
       const k = e.key || '';
       if (k === 'Shift' || k === 'Control' || k === 'Alt' || k === 'Meta' || k === 'Tab' || k === 'Escape') return;
@@ -169,11 +263,11 @@
       lastEditorKeyTs = Date.now();
     }
   }
-  window.addEventListener('keydown', (e) => { if (e && e.isTrusted) markUserInteraction(); markEditorTypingIfApplicable(e); }, { capture: true, passive: true });
+  window.addEventListener('keydown', (e) => { if (e && e.isTrusted && !isOwnUiEventTarget(e.target)) markUserInteraction(); markEditorTypingIfApplicable(e); }, { capture: true, passive: true });
   window.addEventListener('input', markEditorTypingIfApplicable, { capture: true, passive: true });
-  window.addEventListener('mousedown', (e) => { if (e && e.isTrusted) markUserInteraction(); }, { capture: true, passive: true });
-  window.addEventListener('wheel', (e) => { if (e && e.isTrusted) markUserInteraction(); }, { capture: true, passive: true });
-  window.addEventListener('pointerdown', (e) => { if (e && e.isTrusted) markUserInteraction(); }, { capture: true, passive: true });
+  window.addEventListener('mousedown', (e) => { if (e && e.isTrusted && !isOwnUiEventTarget(e.target)) markUserInteraction(); }, { capture: true, passive: true });
+  window.addEventListener('wheel', (e) => { if (e && e.isTrusted && !isOwnUiEventTarget(e.target)) markUserInteraction(); }, { capture: true, passive: true });
+  window.addEventListener('pointerdown', (e) => { if (e && e.isTrusted && !isOwnUiEventTarget(e.target)) markUserInteraction(); }, { capture: true, passive: true });
 
   // 零状态（/app 新建页）专用输入防打扰：仅在用户已有草稿、刚在输入框按键或选中文本时避让，
   // 不被 Gemini 默认自动聚焦的空 .ql-editor（ql-blank）或点击「发起新对话」本身误拦截
@@ -190,7 +284,7 @@
   function isUserActivelyTypingOrInteracting(windowMs = USER_ACTIVE_MENU_SUPPRESS_MS) {
     if (Date.now() - lastUserInteractionTs < windowMs) return true;
     const activeEl = document.activeElement;
-    if (activeEl && (activeEl.isContentEditable || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT' || activeEl.closest('rich-textarea, .text-input-field'))) {
+    if (activeEl && !isOwnUiEventTarget(activeEl) && (activeEl.isContentEditable || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT' || activeEl.closest('rich-textarea, .text-input-field'))) {
       return true;
     }
     try {
@@ -236,6 +330,134 @@
       if (v === '0' || v === 'false') return false;
     } catch {}
     return fallback;
+  }
+
+  function normalizeDefaultModeChoice(val) {
+    if (val === true) return 'task';
+    if (val === false) return 'keep';
+    const s = String(val ?? '').trim().toLowerCase();
+    if (s === 'task' || s === 'tasks' || s === '任务') return 'task';
+    if (s === 'chat' || s === '对话') return 'chat';
+    if (s === 'keep' || s === 'off' || s === 'none' || s === 'default' || s === '保持默认') return 'keep';
+    return DEFAULT_MODE_CHOICE;
+  }
+
+  function normalizeDefaultModelChoice(val) {
+    if (val === true) return 'neon';
+    if (val === false) return 'keep';
+    const raw = String(val ?? '').trim();
+    const lower = raw.toLowerCase();
+    if (!lower) return DEFAULT_MODEL_CHOICE;
+    if (lower === 'keep' || lower === 'off' || lower === 'none' || lower === 'default' || lower === '保持默认') return 'keep';
+    if (lower === 'hydrogen') return 'helium';
+    if (lower === '自动') return 'auto';
+    if (Object.prototype.hasOwnProperty.call(BUILTIN_MODEL_SPECS, lower)) return lower;
+    if (lower.startsWith('id:')) {
+      const idPart = raw.slice(3).trim().toLowerCase();
+      if (!idPart) return 'keep';
+      for (const k of BUILTIN_MODEL_ORDER) {
+        if (BUILTIN_MODEL_SPECS[k].modeId && BUILTIN_MODEL_SPECS[k].modeId === idPart) return k;
+      }
+      return 'id:' + idPart;
+    }
+    if (lower.startsWith('text:')) {
+      const txtPart = raw.slice(5).trim();
+      return txtPart ? 'text:' + txtPart.slice(0, 64) : 'keep';
+    }
+    if (/^[0-9a-f]{16}$/i.test(lower)) {
+      for (const k of BUILTIN_MODEL_ORDER) {
+        if (BUILTIN_MODEL_SPECS[k].modeId && BUILTIN_MODEL_SPECS[k].modeId === lower) return k;
+      }
+      return 'id:' + lower;
+    }
+    return 'text:' + raw.slice(0, 64);
+  }
+
+  function normalizeDefaultEffortChoice(val) {
+    if (val === true) return 'high';
+    if (val === false) return 'keep';
+    const s = String(val ?? '').trim().toLowerCase();
+    if (s === 'high' || s === '高') return 'high';
+    if (s === 'medium' || s === 'mid' || s === '中') return 'medium';
+    if (s === 'low' || s === '低') return 'low';
+    if (s === 'keep' || s === 'off' || s === 'none' || s === 'default' || s === '保持默认') return 'keep';
+    return DEFAULT_EFFORT_CHOICE;
+  }
+
+  function sanitizeDefaultsCfg(cfg) {
+    return {
+      mode: normalizeDefaultModeChoice(cfg?.mode !== undefined ? cfg.mode : DEFAULT_MODE_CHOICE),
+      model: normalizeDefaultModelChoice(cfg?.model !== undefined ? cfg.model : DEFAULT_MODEL_CHOICE),
+      effort: normalizeDefaultEffortChoice(cfg?.effort !== undefined ? cfg.effort : DEFAULT_EFFORT_CHOICE),
+    };
+  }
+
+  function loadDefaultsCfg() {
+    let base = null;
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_DEFAULTS_CFG);
+      if (raw) base = sanitizeDefaultsCfg(JSON.parse(raw));
+    } catch {}
+    if (!base) {
+      base = {
+        mode: loadBool(STORAGE_KEY_DEFAULT_TASK_MODE, DEFAULT_TASK_MODE) ? 'task' : 'keep',
+        model: loadBool(STORAGE_KEY_DEFAULT_NEON_MODEL, DEFAULT_NEON_MODEL) ? 'neon' : 'keep',
+        effort: loadBool(STORAGE_KEY_DEFAULT_HIGH_EFFORT, DEFAULT_HIGH_EFFORT) ? 'high' : 'keep',
+      };
+    }
+    // 兼容外部自动化调度器（如 gemini-task-dispatcher）通过写入字面量 'false' 临时禁用自动切模式/模型
+    try {
+      if (localStorage.getItem(STORAGE_KEY_DEFAULT_TASK_MODE) === 'false') base.mode = 'keep';
+      if (localStorage.getItem(STORAGE_KEY_DEFAULT_NEON_MODEL) === 'false') base.model = 'keep';
+      if (localStorage.getItem(STORAGE_KEY_DEFAULT_HIGH_EFFORT) === 'false') base.effort = 'keep';
+    } catch {}
+    return base;
+  }
+
+  function persistDefaultsCfg(cfg) {
+    const clean = sanitizeDefaultsCfg(cfg);
+    try {
+      localStorage.setItem(STORAGE_KEY_DEFAULTS_CFG, JSON.stringify(clean));
+      localStorage.setItem(STORAGE_KEY_DEFAULT_TASK_MODE, clean.mode === 'task' ? '1' : '0');
+      localStorage.setItem(STORAGE_KEY_DEFAULT_NEON_MODEL, clean.model === 'neon' ? '1' : '0');
+      localStorage.setItem(STORAGE_KEY_DEFAULT_HIGH_EFFORT, clean.effort === 'high' ? '1' : '0');
+    } catch {}
+    return clean;
+  }
+
+  function loadDiscoveredModels() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_DISCOVERED_MODELS);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((it) => it && typeof it.modeId === 'string' && it.modeId.trim())
+        .map((it) => ({
+          modeId: it.modeId.trim().toLowerCase(),
+          label: String(it.label || it.modeId).trim().slice(0, 48),
+          sublabel: String(it.sublabel || '').trim().slice(0, 64),
+          seenAt: Number(it.seenAt) || 0,
+        }))
+        .slice(0, 20);
+    } catch {
+      return [];
+    }
+  }
+
+  let discoveredModels = loadDiscoveredModels();
+
+  function formatModelChoiceDisplay(modelChoice) {
+    const norm = normalizeDefaultModelChoice(modelChoice);
+    if (norm === 'keep') return '默认';
+    if (BUILTIN_MODEL_SPECS[norm]) return BUILTIN_MODEL_SPECS[norm].label;
+    if (norm.startsWith('id:')) {
+      const id = norm.slice(3);
+      const hit = discoveredModels.find((m) => m.modeId === id);
+      return hit ? hit.label : 'ID:' + id.slice(0, 6);
+    }
+    if (norm.startsWith('text:')) return norm.slice(5);
+    return norm;
   }
 
   function sanitizeRefreshCfg(cfg) {
@@ -644,37 +866,192 @@
     setLedgerEntry(fp, 'confirmed', CLICK_LOCK_TTL_MS, 'confirm_card');
   }
 
-  // ==================== 1. 默认对话 High Effort + 默认 Task 模式控制器 (v0.7 核心新增) ====================
+  // ==================== 1. 可配置默认行为控制器：模式 (Task/Chat/Keep) + 模型 (Neon/Carbon/Helium/Argon/Auto/Custom) + 思考等级 (High/Medium/Low/Keep) (v1.13 升级) ====================
 
   let modeDefaultsBusy = false;
   let modeDefaultsTimer = null;
   let lastSegmentedRowNode = null;
-  let autoTaskAppliedForCurrentZeroState = false;
+  let autoTaskAppliedForCurrentZeroState = false; // 兼容别名（等价于 autoModeAppliedForCurrentZeroState）
+  let autoModeAppliedForCurrentZeroState = false;
+  let autoNeonAppliedForCurrentZeroState = false; // 兼容别名（等价于 autoModelAppliedForCurrentZeroState）
+  let autoModelAppliedForCurrentZeroState = false;
   let userManuallyChoseChatMode = false;
+  let userManuallyChoseMode = false;
   let userManuallyChoseEffort = false;
   let userManuallyChoseModel = false;
-  let autoNeonAppliedForCurrentZeroState = false;
+  let forceApplyDefaultsOnce = false;
   const effortCheckedPaths = new Set();
 
   const defaultsState = {
     currentConversationMode: 'UNKNOWN', // 'TASK' | 'CHAT' | 'UNKNOWN'
     detectedEffortText: '',
+    detectedEffortLevel: 'unknown',     // 'high' | 'medium' | 'low' | 'unknown'
+    detectedModeId: '',
+    detectedModelKey: '',
     isHighEffortInChat: false,
     isNeonModelSelected: false,
+    isTargetModelSelected: false,
     autoHighEffortCount: 0,
+    autoEffortSwitchCount: 0,
     autoTaskModeCount: 0,
+    autoChatModeCount: 0,
+    autoModeSwitchCount: 0,
     autoNeonModelCount: 0,
+    autoModelSwitchCount: 0,
     lastAutoHighEffortAt: null,
+    lastAutoEffortAt: null,
     lastAutoTaskModeAt: null,
+    lastAutoModeAt: null,
     lastAutoNeonModelAt: null,
+    lastAutoModelAt: null,
+    lastModelSkipReason: '',
     userManuallyChoseChatMode: false,
+    userManuallyChoseMode: false,
     userManuallyChoseEffort: false,
     userManuallyChoseModel: false,
   };
 
+  function decodeBardVeMetadataJson(jslogStr) {
+    if (!jslogStr || typeof jslogStr !== 'string') return '';
+    const m = jslogStr.match(/BardVeMetadataKey:([A-Za-z0-9+/=_-]+)/);
+    if (!m) return '';
+    try {
+      const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+      const pad = b64.length % 4 === 0 ? b64 : b64 + '='.repeat(4 - (b64.length % 4));
+      return atob(pad);
+    } catch {
+      return '';
+    }
+  }
+
+  function extractModeIdFromJslog(jslogStr) {
+    const raw = decodeBardVeMetadataJson(jslogStr);
+    if (!raw) return '';
+    const m = raw.match(/"([0-9a-f]{16})"/i);
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  function extractEffortCodeFromJslog(jslogStr) {
+    const raw = decodeBardVeMetadataJson(jslogStr);
+    if (!raw) return 0;
+    const m = raw.match(/"[0-9a-f]{16}"\s*,\s*(\d+)\s*,\s*\d+/i);
+    return m ? Number(m[1]) || 0 : 0;
+  }
+
+  function detectEffortLevelFromLabel(modeBtnText, combinedModeLabel) {
+    const txt = (modeBtnText || '').trim();
+    const comb = (combinedModeLabel || '').trim();
+    if (/(?:^|\s|“|"|')(?:Neon|Carbon|Helium|Hydrogen|Argon|Gemini|Pro|Flash|Ultra)?\s*(?:高|High)(?:$|”|"|'|\s)/i.test(comb) || /\bHigh\b|高[”"']?$/i.test(txt)) {
+      return 'high';
+    }
+    if (/(?:^|\s|“|"|')(?:Neon|Carbon|Helium|Hydrogen|Argon|Gemini|Pro|Flash|Ultra)?\s*(?:中|Medium)(?:$|”|"|'|\s)/i.test(comb) || /\bMedium\b|中[”"']?$/i.test(txt)) {
+      return 'medium';
+    }
+    if (/(?:^|\s|“|"|')(?:Neon|Carbon|Helium|Hydrogen|Argon|Gemini|Pro|Flash|Ultra)?\s*(?:低|Low)(?:$|”|"|'|\s)/i.test(comb) || /\bLow\b|低[”"']?$/i.test(txt)) {
+      return 'low';
+    }
+    return 'unknown';
+  }
+
+  function detectCanonicalModelKey(modeId, modeBtnText, combinedModeLabel) {
+    const id = (modeId || '').toLowerCase();
+    if (id) {
+      for (const k of BUILTIN_MODEL_ORDER) {
+        if (BUILTIN_MODEL_SPECS[k].modeId && BUILTIN_MODEL_SPECS[k].modeId === id) return k;
+      }
+    }
+    const txt = (modeBtnText || '').trim();
+    const comb = (combinedModeLabel || '').trim();
+    if (/^(?:自动|Auto)$/i.test(txt)) return 'auto';
+    for (const k of BUILTIN_MODEL_ORDER) {
+      if (k === 'auto') continue;
+      if (BUILTIN_MODEL_SPECS[k].btnRe.test(txt) || BUILTIN_MODEL_SPECS[k].btnRe.test(comb)) return k;
+    }
+    return id ? 'id:' + id : '';
+  }
+
+  function doesButtonMatchTargetModel(targetModel, modeId, modeBtnText, combinedModeLabel) {
+    const norm = normalizeDefaultModelChoice(targetModel);
+    if (norm === 'keep') return true;
+    const id = (modeId || '').toLowerCase();
+    const txt = (modeBtnText || '').trim();
+    const comb = (combinedModeLabel || '').trim();
+    if (norm.startsWith('id:')) {
+      return id === norm.slice(3);
+    }
+    if (norm.startsWith('text:')) {
+      const kw = norm.slice(5).toLowerCase();
+      return !!(kw && (txt.toLowerCase().includes(kw) || comb.toLowerCase().includes(kw) || id === kw));
+    }
+    const spec = BUILTIN_MODEL_SPECS[norm];
+    if (!spec) return false;
+    if (spec.modeId && id && id === spec.modeId) return true;
+    if (norm === 'auto') return /^(?:自动|Auto)$/i.test(txt);
+    return spec.btnRe.test(txt) || spec.btnRe.test(comb);
+  }
+
+  function doesMenuItemMatchTargetModel(el, targetModel) {
+    if (!el) return false;
+    const norm = normalizeDefaultModelChoice(targetModel);
+    if (norm === 'keep') return false;
+    const id = (el.getAttribute('data-mode-id') || extractModeIdFromJslog(el.getAttribute('jslog') || '') || '').trim().toLowerCase();
+    const rawText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const titleEl = el.querySelector('.label, .title, [class*="label"]');
+    const titleText = titleEl ? (titleEl.textContent || '').replace(/\s+/g, ' ').trim() : rawText;
+
+    if (norm.startsWith('id:')) {
+      return id === norm.slice(3);
+    }
+    if (norm.startsWith('text:')) {
+      const kw = norm.slice(5).toLowerCase();
+      return !!(kw && (rawText.toLowerCase().includes(kw) || id === kw));
+    }
+    const spec = BUILTIN_MODEL_SPECS[norm];
+    if (!spec) return false;
+    if (spec.modeId && id === spec.modeId) return true;
+    if (norm === 'auto') {
+      return spec.re.test(titleText) || spec.re.test(rawText);
+    }
+    return spec.re.test(titleText) || spec.re.test(rawText);
+  }
+
+  function recordDiscoveredModelsFromMenu(items) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    let changed = false;
+    const now = Date.now();
+    const byId = new Map(discoveredModels.map((m) => [m.modeId, m]));
+    for (const el of items) {
+      if (!el || typeof el.getAttribute !== 'function') continue;
+      const modeId = (el.getAttribute('data-mode-id') || '').trim().toLowerCase();
+      if (!modeId) continue;
+      const lines = (el.innerText || el.textContent || '')
+        .split(/\r?\n/)
+        .map((s) => s.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+      const lblNode = el.querySelector('.label');
+      const subNode = el.querySelector('.sublabel, .description');
+      const label = (lblNode?.textContent || lines[0] || modeId).replace(/\s+/g, ' ').trim().slice(0, 48);
+      const sublabel = (subNode?.textContent || (lines.length > 1 ? lines.slice(1).join(' · ') : '')).replace(/\s+/g, ' ').trim().slice(0, 64);
+      const prev = byId.get(modeId);
+      if (!prev || prev.label !== label || prev.sublabel !== sublabel) {
+        changed = true;
+      }
+      byId.set(modeId, { modeId, label, sublabel, seenAt: now });
+    }
+    if (changed) {
+      discoveredModels = Array.from(byId.values()).slice(0, 20);
+      try {
+        localStorage.setItem(STORAGE_KEY_DISCOVERED_MODELS, JSON.stringify(discoveredModels));
+      } catch {}
+      if (tracePanelRoot && typeof tracePanelRoot.__refreshModelSelectOptions === 'function') {
+        try { tracePanelRoot.__refreshModelSelectOptions(); } catch {}
+      }
+    }
+  }
+
   function getSegmentedModeButtons() {
     const row =
-      document.querySelector('gem-segmented-button-row') ||
+      document.querySelector('gem-segmented-button-row, .gem-segmented-button-row-channel') ||
       document.querySelector('[role="radiogroup"], [role="tablist"]');
     const segBtns = Array.from(
       document.querySelectorAll(
@@ -721,20 +1098,25 @@
     );
   }
 
+  function getTargetDefaultsCfg() {
+    if (typeof state !== 'undefined' && state && state.defaultsConfig) {
+      return state.defaultsConfig;
+    }
+    return { mode: DEFAULT_MODE_CHOICE, model: DEFAULT_MODEL_CHOICE, effort: DEFAULT_EFFORT_CHOICE };
+  }
+
   function inspectCurrentModeAndEffort() {
     const { row, chatBtn, taskBtn } = getSegmentedModeButtons();
     const modeBtn = getModePickerButton();
-    const modeBtnText = modeBtn ? (modeBtn.innerText || '').replace(/\s+/g, ' ').trim() : '';
+    const modeBtnText = modeBtn ? (modeBtn.innerText || modeBtn.textContent || '').replace(/\s+/g, ' ').trim() : '';
     const modeBtnAria = modeBtn ? (modeBtn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim() : '';
+    const modeBtnJslog = modeBtn ? (modeBtn.getAttribute('jslog') || '') : '';
+    const detectedModeId = extractModeIdFromJslog(modeBtnJslog);
     const combinedModeLabel = (modeBtnText + ' ' + modeBtnAria).trim();
 
-    // 在「对话」模式下，选中高思考等级时按钮文案为 "Neon 高" / "Carbon 高" / "Hydrogen 高" / "Neon High"
-    const isHighEffortLabel =
-      /(?:^|\s|“|"|')(?:Neon|Carbon|Hydrogen|Gemini|Pro|Flash|Ultra)?\s*(?:高|High)(?:$|”|"|'|\s)/i.test(
-        combinedModeLabel
-      ) || /\bHigh\b|高[”"']?$/i.test(modeBtnText);
-
-    const isAutoModelSelected = /^(自动|Auto)$/i.test(modeBtnText);
+    const detectedEffortLevel = detectEffortLevelFromLabel(modeBtnText, combinedModeLabel);
+    const isHighEffortLabel = detectedEffortLevel === 'high';
+    const isAutoModelSelected = /^(自动|Auto)$/i.test(modeBtnText) || detectedModeId === '1d44b34bcaa1c04d';
 
     let convMode = 'UNKNOWN';
     if (chatBtn && taskBtn && isElementVisible(taskBtn)) {
@@ -748,14 +1130,23 @@
       convMode = 'CHAT';
     }
 
-    const isNeonModelSelected = /\bNeon\b/i.test(combinedModeLabel);
+    const detectedModelKey = detectCanonicalModelKey(detectedModeId, modeBtnText, combinedModeLabel);
+    const isNeonModelSelected = detectedModelKey === 'neon' || /\bNeon\b/i.test(combinedModeLabel);
+    const targetCfg = getTargetDefaultsCfg();
+    const isTargetModelSelected = doesButtonMatchTargetModel(targetCfg.model, detectedModeId, modeBtnText, combinedModeLabel);
+
     defaultsState.currentConversationMode = convMode;
     defaultsState.detectedEffortText = modeBtnText;
+    defaultsState.detectedEffortLevel = detectedEffortLevel;
+    defaultsState.detectedModeId = detectedModeId;
+    defaultsState.detectedModelKey = detectedModelKey;
     defaultsState.isNeonModelSelected = isNeonModelSelected;
+    defaultsState.isTargetModelSelected = isTargetModelSelected;
     if (convMode === 'CHAT') {
       defaultsState.isHighEffortInChat = isHighEffortLabel;
     }
     defaultsState.userManuallyChoseChatMode = userManuallyChoseChatMode;
+    defaultsState.userManuallyChoseMode = userManuallyChoseMode;
     defaultsState.userManuallyChoseEffort = userManuallyChoseEffort;
     defaultsState.userManuallyChoseModel = userManuallyChoseModel;
 
@@ -766,11 +1157,15 @@
       modeBtn,
       modeBtnText,
       modeBtnAria,
+      detectedModeId,
+      detectedModelKey,
+      detectedEffortLevel,
       convMode,
       isHighEffortLabel,
       isAutoModelSelected,
       isNeonModelSelected,
-      hasZeroStateSeg: !!(chatBtn && taskBtn && isElementVisible(taskBtn)),
+      isTargetModelSelected,
+      hasZeroStateSeg: !!(chatBtn && taskBtn && (isElementVisible(taskBtn) || isElementVisible(chatBtn))),
     };
   }
 
@@ -785,37 +1180,78 @@
     for (const ov of overlays) {
       if (!isElementVisible(ov)) continue;
       if (ownControlsId && ov.id === ownControlsId) continue;
-      if (ov.querySelector('gem-menu-item[data-mode-id], gem-menu-item[value="thinking_level"]')) continue;
+      if (ov.querySelector('gem-menu-item[data-mode-id], gem-menu-item[value="thinking_level"], gem-menu-item[jslog^="323336;"]')) continue;
       return true;
     }
     return false;
   }
 
-  function applyHighEffortViaMenu(checkedKeyToRecord, onDone) {
+  function findMatchingEffortRadio(effortRadios, targetEffort) {
+    if (!Array.isArray(effortRadios) || effortRadios.length === 0) return null;
+    const norm = normalizeDefaultEffortChoice(targetEffort);
+    if (norm === 'keep') return null;
+
+    const wantCode = norm === 'high' ? 2 : norm === 'medium' ? 4 : 1;
+    const byMeta = effortRadios.find((el) => extractEffortCodeFromJslog(el.getAttribute('jslog') || '') === wantCode);
+    if (byMeta) return byMeta;
+
+    const byText = effortRadios.find((el) => {
+      const lbl = (el.querySelector('.label')?.textContent || '').trim();
+      const sub = (el.querySelector('.sublabel')?.textContent || '').trim();
+      const raw = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (norm === 'high') {
+        return lbl === '高' || /^high$/i.test(lbl) || /超级详尽|thorough|detailed/i.test(sub) || /^(?:高|High)\b/i.test(raw);
+      }
+      if (norm === 'medium') {
+        return lbl === '中' || /^medium$/i.test(lbl) || /深度适中|均衡|moderate|balanced/i.test(sub) || /^(?:中|Medium)\b/i.test(raw);
+      }
+      if (norm === 'low') {
+        return lbl === '低' || /^low$/i.test(lbl) || /快速、高效|快速|简洁|fast|efficient|concise/i.test(sub) || /^(?:低|Low)\b/i.test(raw);
+      }
+      return false;
+    });
+    if (byText) return byText;
+
+    if (effortRadios.length >= 3) {
+      if (norm === 'low') return effortRadios[0];
+      if (norm === 'medium') return effortRadios[1];
+      if (norm === 'high') return effortRadios[effortRadios.length - 1];
+    }
+    return null;
+  }
+
+  function applyEffortViaMenu(targetEffort, checkedKeyToRecord, { force = false, onDone = null } = {}) {
+    const normEffort = normalizeDefaultEffortChoice(targetEffort);
+    if (normEffort === 'keep') {
+      if (onDone) onDone(false);
+      return;
+    }
     const modeBtn = getModePickerButton();
     if (!modeBtn || modeBtn.disabled || modeBtn.getAttribute('aria-disabled') === 'true') {
       if (onDone) onDone(false);
       return;
     }
 
-    const combined = ((modeBtn.innerText || '') + ' ' + (modeBtn.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
-    if (/\bHigh\b|高[”"']?$/i.test((modeBtn.innerText || '').trim()) || /高[”"']?$/i.test(combined)) {
-      defaultsState.isHighEffortInChat = true;
+    const modeBtnText = (modeBtn.innerText || modeBtn.textContent || '').replace(/\s+/g, ' ').trim();
+    const combined = (modeBtnText + ' ' + (modeBtn.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+    const detectedLevel = detectEffortLevelFromLabel(modeBtnText, combined);
+    if (detectedLevel === normEffort) {
+      if (normEffort === 'high') defaultsState.isHighEffortInChat = true;
       if (checkedKeyToRecord) effortCheckedPaths.add(checkedKeyToRecord);
       if (onDone) onDone(true);
       return;
     }
 
     const isZeroStateNow = isAppRootPage(location.pathname) && document.querySelectorAll('user-query, model-response').length === 0;
-    const typingBlocked = isZeroStateNow ? isUserTypingInZeroState() : isUserActivelyTypingOrInteracting();
-    if (modeDefaultsBusy || isOtherMenuOverlayOpen() || hasUnsentUserDraft() || typingBlocked || detectRunningSignals().length > 0) {
+    const typingBlocked = force ? false : (isZeroStateNow ? isUserTypingInZeroState() : isUserActivelyTypingOrInteracting());
+    if (modeDefaultsBusy || (!force && (isOtherMenuOverlayOpen() || hasUnsentUserDraft())) || typingBlocked || detectRunningSignals().length > 0) {
       scheduleEnsureDefaults(260);
       if (onDone) onDone(false);
       return;
     }
 
     modeDefaultsBusy = true;
-    let clickedHigh = false;
+    let clickedEffort = false;
 
     try {
       if (modeBtn.getAttribute('aria-expanded') !== 'true') {
@@ -827,48 +1263,49 @@
       return;
     }
 
-    setTimeout(() => {
-      try {
-        const tlHeader = document.querySelector('bard-mode-switcher gem-menu-item[value="thinking_level"], gem-menu-item[jslog^="323337;"]');
-        if (tlHeader) {
-          tlHeader.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: true }));
-        }
+    const queryEffortRadios = () => {
+      let radios = Array.from(
+        document.querySelectorAll(
+          'bard-mode-switcher gem-menu-item[role="menuitemradio"][jslog^="323336;"], .cdk-overlay-container gem-menu-item[role="menuitemradio"][jslog^="323336;"]'
+        )
+      );
+      if (radios.length === 0) {
+        radios = Array.from(
+          document.querySelectorAll('.cdk-overlay-container [role="menuitemradio"], bard-mode-switcher [role="menuitemradio"]')
+        ).filter((el) => !el.hasAttribute('data-mode-id'));
+      }
+      return radios;
+    };
 
-        let effortRadios = Array.from(
+    const finishEffortSelection = (radios) => {
+      try {
+        const modelItems = Array.from(
           document.querySelectorAll(
-            'bard-mode-switcher gem-menu-item[role="menuitemradio"][jslog^="323336;"], .cdk-overlay-container gem-menu-item[role="menuitemradio"][jslog^="323336;"]'
+            '.cdk-overlay-container gem-menu-item[role="menuitemradio"][data-mode-id], bard-mode-switcher gem-menu-item[role="menuitemradio"][data-mode-id]'
           )
         );
-        if (effortRadios.length === 0) {
-          effortRadios = Array.from(
-            document.querySelectorAll('.cdk-overlay-container [role="menuitemradio"], bard-mode-switcher [role="menuitemradio"]')
-          ).filter((el) => !el.hasAttribute('data-mode-id'));
-        }
+        recordDiscoveredModelsFromMenu(modelItems);
 
-        let highItem = effortRadios.find((el) => {
-          const lbl = (el.querySelector('.label')?.textContent || '').trim();
-          const sub = (el.querySelector('.sublabel')?.textContent || '').trim();
-          return lbl === '高' || /^high$/i.test(lbl) || /超级详尽|thorough|detailed/i.test(sub);
-        });
-        if (!highItem && effortRadios.length >= 3) {
-          highItem = effortRadios[effortRadios.length - 1];
-        }
-
+        const targetItem = findMatchingEffortRadio(radios, normEffort);
         if (checkedKeyToRecord) {
           effortCheckedPaths.add(checkedKeyToRecord);
         }
-
-        if (highItem) {
+        if (targetItem) {
           const alreadyChecked =
-            highItem.getAttribute('aria-checked') === 'true' || highItem.classList.contains('selected');
+            targetItem.getAttribute('aria-checked') === 'true' || targetItem.classList.contains('selected');
           if (!alreadyChecked) {
-            highItem.click();
-            clickedHigh = true;
-            defaultsState.autoHighEffortCount += 1;
-            defaultsState.lastAutoHighEffortAt = new Date().toISOString();
-            console.log('[Gemini Auto-Confirm v1.2] Auto-selected High Effort (高)');
+            targetItem.click();
+            clickedEffort = true;
+            defaultsState.autoEffortSwitchCount += 1;
+            defaultsState.lastAutoEffortAt = new Date().toISOString();
+            if (normEffort === 'high') {
+              defaultsState.autoHighEffortCount += 1;
+              defaultsState.lastAutoHighEffortAt = defaultsState.lastAutoEffortAt;
+            }
+            console.log('[Gemini Auto-Confirm v1.13] Auto-selected Effort:', normEffort);
           }
-          defaultsState.isHighEffortInChat = true;
+          defaultsState.isHighEffortInChat = normEffort === 'high';
+          defaultsState.detectedEffortLevel = normEffort;
         }
       } catch {}
 
@@ -882,37 +1319,71 @@
         modeDefaultsBusy = false;
         inspectCurrentModeAndEffort();
         renderBadgeText();
-        if (onDone) onDone(clickedHigh);
+        if (onDone) onDone(clickedEffort);
         scheduleEnsureDefaults(90);
       }, 120);
+    };
+
+    setTimeout(() => {
+      try {
+        const tlHeader = document.querySelector(
+          '.cdk-overlay-container gem-menu-item[value="thinking_level"], bard-mode-switcher gem-menu-item[value="thinking_level"], gem-menu-item[jslog^="323337;"]'
+        );
+        if (tlHeader) {
+          tlHeader.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, cancelable: true }));
+          tlHeader.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true }));
+        }
+        const immediateRadios = queryEffortRadios();
+        if (immediateRadios.length > 0 || !tlHeader) {
+          finishEffortSelection(immediateRadios);
+        } else {
+          setTimeout(() => finishEffortSelection(queryEffortRadios()), 130);
+        }
+      } catch {
+        finishEffortSelection([]);
+      }
     }, 220);
   }
 
-  function applyNeonModelViaMenu(onDone) {
+  function applyHighEffortViaMenu(checkedKeyToRecord, onDone) {
+    return applyEffortViaMenu('high', checkedKeyToRecord, { onDone });
+  }
+
+  function applyModelViaMenu(targetModel, { force = false, onDone = null } = {}) {
+    const normModel = normalizeDefaultModelChoice(targetModel);
+    if (normModel === 'keep') {
+      if (onDone) onDone(false);
+      return;
+    }
     const modeBtn = getModePickerButton();
     if (!modeBtn || modeBtn.disabled || modeBtn.getAttribute('aria-disabled') === 'true') {
       if (onDone) onDone(false);
       return;
     }
 
-    const combined = ((modeBtn.innerText || '') + ' ' + (modeBtn.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
-    if (/\bNeon\b/i.test(combined)) {
+    const modeBtnText = (modeBtn.innerText || modeBtn.textContent || '').replace(/\s+/g, ' ').trim();
+    const modeBtnAria = (modeBtn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const detectedModeId = extractModeIdFromJslog(modeBtn.getAttribute('jslog') || '');
+    const combined = (modeBtnText + ' ' + modeBtnAria).trim();
+    if (doesButtonMatchTargetModel(normModel, detectedModeId, modeBtnText, combined)) {
+      autoModelAppliedForCurrentZeroState = true;
       autoNeonAppliedForCurrentZeroState = true;
-      defaultsState.isNeonModelSelected = true;
+      defaultsState.isTargetModelSelected = true;
+      if (normModel === 'neon') defaultsState.isNeonModelSelected = true;
       if (onDone) onDone(true);
       return;
     }
 
     const isZeroStateNow = isAppRootPage(location.pathname) && document.querySelectorAll('user-query, model-response').length === 0;
-    const typingBlocked = isZeroStateNow ? isUserTypingInZeroState() : isUserActivelyTypingOrInteracting();
-    if (modeDefaultsBusy || isOtherMenuOverlayOpen() || hasUnsentUserDraft() || typingBlocked || detectRunningSignals().length > 0) {
+    const typingBlocked = force ? false : (isZeroStateNow ? isUserTypingInZeroState() : isUserActivelyTypingOrInteracting());
+    if (modeDefaultsBusy || (!force && (isOtherMenuOverlayOpen() || hasUnsentUserDraft())) || typingBlocked || detectRunningSignals().length > 0) {
       scheduleEnsureDefaults(260);
       if (onDone) onDone(false);
       return;
     }
 
     modeDefaultsBusy = true;
-    let clickedNeon = false;
+    let clickedModel = false;
 
     try {
       if (modeBtn.getAttribute('aria-expanded') !== 'true') {
@@ -931,30 +1402,47 @@
             '.cdk-overlay-container gem-menu-item[role="menuitemradio"][data-mode-id], bard-mode-switcher gem-menu-item[role="menuitemradio"][data-mode-id]'
           )
         );
+        recordDiscoveredModelsFromMenu(modelItems);
         if (modelItems.length === 0) {
           modelItems = Array.from(
             document.querySelectorAll(
               '.cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container .mat-mdc-menu-item, bard-mode-switcher [role="menuitemradio"]'
             )
-          );
+          ).filter((el) => !String(el.getAttribute('jslog') || '').startsWith('323336;'));
         }
-        const neonItem =
-          modelItems.find((el) => /\bNeon\b/i.test((el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim())) ||
-          modelItems.find((el) => el.getAttribute('data-mode-id') === '797f3d0293f288ad') ||
-          null;
 
-        if (neonItem) {
+        const matchedItem = modelItems.find(
+          (el) =>
+            el.getAttribute('aria-disabled') !== 'true' &&
+            !el.hasAttribute('disabled') &&
+            doesMenuItemMatchTargetModel(el, normModel)
+        ) || null;
+
+        if (matchedItem) {
           const alreadyChecked =
-            neonItem.getAttribute('aria-checked') === 'true' || neonItem.classList.contains('selected');
+            matchedItem.getAttribute('aria-checked') === 'true' || matchedItem.classList.contains('selected');
           if (!alreadyChecked) {
-            neonItem.click();
-            clickedNeon = true;
-            defaultsState.autoNeonModelCount += 1;
-            defaultsState.lastAutoNeonModelAt = new Date().toISOString();
-            console.log('[Gemini Auto-Confirm v1.9] Auto-selected Neon model');
+            matchedItem.click();
+            clickedModel = true;
+            effortCheckedPaths.clear();
+            defaultsState.autoModelSwitchCount += 1;
+            defaultsState.lastAutoModelAt = new Date().toISOString();
+            if (normModel === 'neon') {
+              defaultsState.autoNeonModelCount += 1;
+              defaultsState.lastAutoNeonModelAt = defaultsState.lastAutoModelAt;
+            }
+            console.log('[Gemini Auto-Confirm v1.13] Auto-selected Model:', normModel);
           }
+          autoModelAppliedForCurrentZeroState = true;
           autoNeonAppliedForCurrentZeroState = true;
-          defaultsState.isNeonModelSelected = true;
+          defaultsState.isTargetModelSelected = true;
+          defaultsState.lastModelSkipReason = '';
+          if (normModel === 'neon') defaultsState.isNeonModelSelected = true;
+        } else if (modelItems.length > 0) {
+          // 菜单已正常展开但当前模式不含目标模型（例如 Task 模式下无 Auto「自动」选项），锁定本轮避免反复闪烁开菜单
+          autoModelAppliedForCurrentZeroState = true;
+          autoNeonAppliedForCurrentZeroState = true;
+          defaultsState.lastModelSkipReason = 'unavailable_in_current_mode:' + normModel;
         }
       } catch {}
 
@@ -967,24 +1455,38 @@
         } catch {}
         modeDefaultsBusy = false;
         const afterInfo = inspectCurrentModeAndEffort();
-        if (afterInfo.isNeonModelSelected) {
+        if (afterInfo.isTargetModelSelected) {
+          autoModelAppliedForCurrentZeroState = true;
           autoNeonAppliedForCurrentZeroState = true;
         }
         renderBadgeText();
-        if (onDone) onDone(clickedNeon || afterInfo.isNeonModelSelected);
+        if (onDone) onDone(clickedModel || afterInfo.isTargetModelSelected);
         scheduleEnsureDefaults(160);
       }, 160);
     }, 260);
   }
 
+  function applyNeonModelViaMenu(onDone) {
+    return applyModelViaMenu('neon', { onDone });
+  }
+
   function ensureConversationDefaults() {
-    if (!state.enabled) return;
+    if (!state.enabled && !forceApplyDefaultsOnce) return;
     if (modeDefaultsBusy) {
       scheduleEnsureDefaults(180);
       return;
     }
     if (!isConversationPage(location.pathname) && !isAppRootPage(location.pathname)) return;
-    if (detectRunningSignals().length > 0) return;
+    if (detectRunningSignals().length > 0) {
+      forceApplyDefaultsOnce = false;
+      return;
+    }
+
+    const forceNow = forceApplyDefaultsOnce;
+    const cfg = getTargetDefaultsCfg();
+    const targetMode = cfg.mode;     // 'task' | 'chat' | 'keep'
+    const targetModel = cfg.model;   // 'neon' | 'carbon' | 'helium' | 'argon' | 'auto' | ... | 'keep'
+    const targetEffort = cfg.effort; // 'high' | 'medium' | 'low' | 'keep'
 
     const info = inspectCurrentModeAndEffort();
 
@@ -993,8 +1495,11 @@
       lastSegmentedRowNode = info.row;
       zeroStateEnteredAt = Date.now();
       autoTaskAppliedForCurrentZeroState = false;
+      autoModeAppliedForCurrentZeroState = false;
       autoNeonAppliedForCurrentZeroState = false;
+      autoModelAppliedForCurrentZeroState = false;
       userManuallyChoseChatMode = false;
+      userManuallyChoseMode = false;
       userManuallyChoseEffort = false;
       userManuallyChoseModel = false;
     } else if (!info.row && lastSegmentedRowNode) {
@@ -1002,14 +1507,23 @@
     }
 
     // 场景 A：新建对话零状态（仅限 /app 根路由且页面尚无历史问答，防止存量会话误触）
-    // v1.10.0：改用 isUserTypingInZeroState()，避免前台自动聚焦空 .ql-editor 或点击「发起新对话」误拦截默认切 Task/Neon
-    if (isAppRootPage(location.pathname) && document.querySelectorAll('user-query, model-response').length === 0) {
-      if (isUserTypingInZeroState()) return;
+    const isZeroStatePage = isAppRootPage(location.pathname) && document.querySelectorAll('user-query, model-response').length === 0;
+    if (isZeroStatePage) {
+      if (!forceNow && isUserTypingInZeroState()) return;
 
       if (!info.hasZeroStateSeg) {
-        // /app 仍在 Angular 水合期，分段按钮尚未挂载：持续重试，并在模式按钮已就绪时也可先切 Neon
-        if (state.defaultNeonModel && !autoNeonAppliedForCurrentZeroState && !userManuallyChoseModel && info.modeBtn && !info.isNeonModelSelected) {
-          applyNeonModelViaMenu();
+        // /app 仍在 Angular 水合期，分段按钮尚未挂载：若无需切模式且模型按钮已就绪可先切模型，否则等待水合
+        if (
+          targetMode === 'keep' &&
+          targetModel !== 'keep' &&
+          !autoModelAppliedForCurrentZeroState &&
+          !userManuallyChoseModel &&
+          info.modeBtn &&
+          !info.isTargetModelSelected
+        ) {
+          forceApplyDefaultsOnce = false;
+          applyModelViaMenu(targetModel, { force: forceNow });
+          return;
         }
         if (Date.now() - zeroStateEnteredAt < 25000) {
           scheduleEnsureDefaults(350);
@@ -1017,77 +1531,94 @@
         return;
       }
 
-      // 1) 优先直切 Task 模式，且等待按钮真实处于选中态才锁死 autoTaskAppliedForCurrentZeroState
+      // 1) 优先切换默认模式（'task' -> 任务，'chat' -> 对话，'keep' -> 不改动）
       if (
-        state.defaultTaskMode &&
-        !autoTaskAppliedForCurrentZeroState &&
-        !userManuallyChoseChatMode &&
-        info.taskBtn
+        targetMode !== 'keep' &&
+        !autoModeAppliedForCurrentZeroState &&
+        !userManuallyChoseMode
       ) {
-        if (isSegButtonSelected(info.taskBtn)) {
-          autoTaskAppliedForCurrentZeroState = true;
-        } else if (!hasUnsentUserDraft() && !isOtherMenuOverlayOpen()) {
-          const modeBtn = getModePickerButton();
-          if (modeBtn && modeBtn.getAttribute('aria-expanded') === 'true') {
-            try {
-              modeBtn.click();
-            } catch {}
-          }
-          const editorBefore = document.querySelector('rich-textarea .ql-editor, .text-input-field [contenteditable="true"]');
-          const hadEmptyEditorFocus = !!(
-            editorBefore &&
-            (document.activeElement === editorBefore || editorBefore.contains(document.activeElement)) &&
-            !hasUnsentUserDraft()
-          );
-          info.taskBtn.click();
-          setTimeout(() => {
-            const latest = getSegmentedModeButtons();
-            if (latest.taskBtn && isSegButtonSelected(latest.taskBtn)) {
-              autoTaskAppliedForCurrentZeroState = true;
-              defaultsState.autoTaskModeCount += 1;
-              defaultsState.lastAutoTaskModeAt = new Date().toISOString();
-              console.log('[Gemini Auto-Confirm v1.10.0] Auto-selected Task mode');
-              if (hadEmptyEditorFocus && !document.hidden) {
-                try {
-                  const editorAfter = document.querySelector('rich-textarea .ql-editor, .text-input-field [contenteditable="true"]');
-                  if (editorAfter && !isOtherMenuOverlayOpen()) {
-                    editorAfter.focus({ preventScroll: true });
-                  }
-                } catch {}
-              }
+        const wantBtn = targetMode === 'task' ? info.taskBtn : info.chatBtn;
+        if (wantBtn) {
+          if (isSegButtonSelected(wantBtn)) {
+            autoModeAppliedForCurrentZeroState = true;
+            autoTaskAppliedForCurrentZeroState = true;
+          } else if (forceNow || (!hasUnsentUserDraft() && !isOtherMenuOverlayOpen())) {
+            const modeBtn = getModePickerButton();
+            if (modeBtn && modeBtn.getAttribute('aria-expanded') === 'true') {
+              try { modeBtn.click(); } catch {}
             }
-            inspectCurrentModeAndEffort();
-            renderBadgeText();
-            scheduleEnsureDefaults(180);
-          }, 180);
-          return;
+            const editorBefore = document.querySelector('rich-textarea .ql-editor, .text-input-field [contenteditable="true"]');
+            const hadEmptyEditorFocus = !!(
+              editorBefore &&
+              (document.activeElement === editorBefore || editorBefore.contains(document.activeElement)) &&
+              !hasUnsentUserDraft()
+            );
+            wantBtn.click();
+            setTimeout(() => {
+              const latest = getSegmentedModeButtons();
+              const latestWantBtn = targetMode === 'task' ? latest.taskBtn : latest.chatBtn;
+              if (latestWantBtn && isSegButtonSelected(latestWantBtn)) {
+                autoModeAppliedForCurrentZeroState = true;
+                autoTaskAppliedForCurrentZeroState = true;
+                // 模式切换后模型/思考菜单集合会变化（如 Task 切到 Chat 才出现 Auto 与思考等级），重置后继标志以便下一步立刻同步
+                autoModelAppliedForCurrentZeroState = false;
+                autoNeonAppliedForCurrentZeroState = false;
+                effortCheckedPaths.clear();
+                defaultsState.autoModeSwitchCount += 1;
+                defaultsState.lastAutoModeAt = new Date().toISOString();
+                if (targetMode === 'task') {
+                  defaultsState.autoTaskModeCount += 1;
+                  defaultsState.lastAutoTaskModeAt = defaultsState.lastAutoModeAt;
+                } else {
+                  defaultsState.autoChatModeCount += 1;
+                }
+                console.log('[Gemini Auto-Confirm v1.13] Auto-selected Mode:', targetMode);
+                if (hadEmptyEditorFocus && !document.hidden) {
+                  try {
+                    const editorAfter = document.querySelector('rich-textarea .ql-editor, .text-input-field [contenteditable="true"]');
+                    if (editorAfter && !isOtherMenuOverlayOpen()) {
+                      editorAfter.focus({ preventScroll: true });
+                    }
+                  } catch {}
+                }
+              }
+              inspectCurrentModeAndEffort();
+              renderBadgeText();
+              scheduleEnsureDefaults(180);
+            }, 180);
+            return;
+          }
         }
       }
 
-      // 2) v1.9 自动切换至 Neon 模型（无论刚切入 Task 还是打开即为默认模型，只要非 Neon 且用户未手动改模型）
+      // 2) 自动切换默认模型（当当前模式为 Task 且目标模型为仅对话支持的 Auto 时自动跳过防闪烁）
       if (
-        state.defaultNeonModel &&
-        !autoNeonAppliedForCurrentZeroState &&
+        targetModel !== 'keep' &&
+        !autoModelAppliedForCurrentZeroState &&
         !userManuallyChoseModel
       ) {
-        if (!info.modeBtn || !info.modeBtnText) {
+        if (info.convMode === 'TASK' && targetModel === 'auto') {
+          autoModelAppliedForCurrentZeroState = true;
+          autoNeonAppliedForCurrentZeroState = true;
+          defaultsState.lastModelSkipReason = 'auto_unavailable_in_task_mode';
+        } else if (!info.modeBtn || !info.modeBtnText) {
           if (Date.now() - zeroStateEnteredAt < 20000) {
             scheduleEnsureDefaults(260);
             return;
           }
-        } else if (info.isNeonModelSelected) {
+        } else if (info.isTargetModelSelected) {
+          autoModelAppliedForCurrentZeroState = true;
           autoNeonAppliedForCurrentZeroState = true;
         } else {
-          applyNeonModelViaMenu();
+          applyModelViaMenu(targetModel, { force: forceNow });
           return;
         }
       }
 
-      // 仅当未开启 defaultTaskMode（或用户手动切回对话）时，才对 Chat 模式尝试设置 High Effort
+      // 3) 对话模式下应用默认思考等级（高 / 中 / 低）
       if (
-        (!state.defaultTaskMode || userManuallyChoseChatMode) &&
         info.convMode === 'CHAT' &&
-        state.defaultHighEffort &&
+        targetEffort !== 'keep' &&
         !userManuallyChoseEffort
       ) {
         if (!info.modeBtn || !info.modeBtnText) {
@@ -1095,33 +1626,57 @@
             scheduleEnsureDefaults(180);
             return;
           }
-        } else if (!info.isHighEffortLabel && !info.isAutoModelSelected) {
-          const zeroStateEffortKey = '__zero_state__:' + info.modeBtnText;
+        } else if (info.detectedEffortLevel !== targetEffort && !info.isAutoModelSelected) {
+          const zeroStateEffortKey = '__zero_state__:' + targetEffort + ':' + info.modeBtnText;
           if (!effortCheckedPaths.has(zeroStateEffortKey)) {
-            applyHighEffortViaMenu(zeroStateEffortKey, () => {
-              inspectCurrentModeAndEffort();
-              renderBadgeText();
+            forceApplyDefaultsOnce = false;
+            applyEffortViaMenu(targetEffort, zeroStateEffortKey, {
+              force: forceNow,
+              onDone: () => {
+                inspectCurrentModeAndEffort();
+                renderBadgeText();
+              },
             });
             return;
           }
         }
       }
+      forceApplyDefaultsOnce = false;
       return;
     }
 
-    // 场景 B：存量「对话」模式会话（/app/<id> 且非 Task 模式会话），确保默认思考等级为「高」
-    if (isUserActivelyTypingOrInteracting()) return;
+    // 场景 B：存量会话（/app/<id>）
+    // - 当用户在面板手动点「立即应用」或刚修改下拉选项触发 forceNow 时，若当前会话空闲且模型不匹配，立即代切模型
+    // - 常规巡检下，仅对存量「对话」模式会话按需同步思考等级，不擅自改动存量会话的模型
+    if (!forceNow && isUserActivelyTypingOrInteracting()) return;
+
+    if (
+      forceNow &&
+      isConversationPage(location.pathname) &&
+      targetModel !== 'keep' &&
+      !userManuallyChoseModel &&
+      info.modeBtn &&
+      !info.isTargetModelSelected &&
+      !(info.convMode === 'TASK' && targetModel === 'auto')
+    ) {
+      forceApplyDefaultsOnce = false;
+      applyModelViaMenu(targetModel, { force: true });
+      return;
+    }
+
+    forceApplyDefaultsOnce = false;
+    const convEffortKey = location.pathname + ':' + targetEffort;
     if (
       isConversationPage(location.pathname) &&
       info.convMode === 'CHAT' &&
-      state.defaultHighEffort &&
+      targetEffort !== 'keep' &&
       !userManuallyChoseEffort &&
-      !info.isHighEffortLabel &&
+      info.detectedEffortLevel !== targetEffort &&
       !info.isAutoModelSelected &&
       info.modeBtn &&
-      !effortCheckedPaths.has(location.pathname)
+      !effortCheckedPaths.has(convEffortKey)
     ) {
-      applyHighEffortViaMenu(location.pathname);
+      applyEffortViaMenu(targetEffort, convEffortKey, { force: forceNow });
     }
   }
 
@@ -1133,21 +1688,25 @@
     }, delayMs);
   }
 
-  // 监听用户的真实手动点击（e.isTrusted === true），尊重用户显式切换「对话」或手动调整思考等级，并在点「发起新对话」时重置
+  // 监听用户的真实手动点击（e.isTrusted === true），尊重用户显式切换模式/模型/思考等级，并在点「发起新对话」时重置
   function onDocumentUserClickCapture(e) {
     if (!e || !e.isTrusted) return;
     const target = e.target;
     if (!target || typeof target.closest !== 'function') return;
+    if (isOwnUiEventTarget(target)) return;
 
-    // 1. 用户点击「发起新对话」或左上角 Gemini 徽标 -> 重置新会话状态，使新会话重新默认应用 High Effort + Task 模式
+    // 1. 用户点击「发起新对话」或左上角 Gemini 徽标 -> 重置新会话状态，使新会话重新应用配置的默认模式+模型+思考等级
     const newChatTrigger = target.closest(
       'gem-nav-list-item[data-test-id="new-chat-button"], a[href="/app"], [data-test-id="side-nav-sparkle-button"]'
     );
     if (newChatTrigger) {
       zeroStateEnteredAt = Date.now();
       autoTaskAppliedForCurrentZeroState = false;
+      autoModeAppliedForCurrentZeroState = false;
       autoNeonAppliedForCurrentZeroState = false;
+      autoModelAppliedForCurrentZeroState = false;
       userManuallyChoseChatMode = false;
+      userManuallyChoseMode = false;
       userManuallyChoseEffort = false;
       userManuallyChoseModel = false;
       effortCheckedPaths.clear();
@@ -1155,28 +1714,34 @@
       return;
     }
 
-    // 2. 用户手动点击「对话」分段按钮 -> 尊重用户留在「对话」模式，不再强切回「任务」，但自动确保「对话」模式处于 High Effort
+    // 2. 用户手动点击「对话」或「任务」分段按钮 -> 双向尊重用户手动选择，不再强切回默认模式
     const segBtn = target.closest('gem-segmented-button button, button[jslog^="370079;"], button[jslog^="370080;"]');
     if (segBtn) {
       const jslog = segBtn.getAttribute('jslog') || '';
       const txt = (segBtn.innerText || '').trim();
       const hostVal = segBtn.closest('gem-segmented-button')?.getAttribute('data-value');
       if (jslog.startsWith('370079;') || hostVal === '0' || /^(对话|Chat)$/i.test(txt)) {
+        userManuallyChoseMode = true;
         userManuallyChoseChatMode = true;
+        autoModeAppliedForCurrentZeroState = true;
         autoTaskAppliedForCurrentZeroState = true;
+        defaultsState.userManuallyChoseMode = true;
         defaultsState.userManuallyChoseChatMode = true;
-        // 切回「对话」模式后，延迟 260ms 检查并确保「对话」模式的思考等级为「高」
         setTimeout(() => {
           const info = inspectCurrentModeAndEffort();
-          if (state.defaultHighEffort && !userManuallyChoseEffort && info.convMode === 'CHAT' && !info.isHighEffortLabel) {
-            applyHighEffortViaMenu('__manual_chat__:' + location.pathname);
+          const targetEffort = getTargetDefaultsCfg().effort;
+          if (targetEffort !== 'keep' && !userManuallyChoseEffort && info.convMode === 'CHAT' && info.detectedEffortLevel !== targetEffort && !info.isAutoModelSelected) {
+            applyEffortViaMenu(targetEffort, '__manual_chat__:' + targetEffort + ':' + location.pathname);
           } else {
             renderBadgeText();
           }
         }, 260);
       } else if (jslog.startsWith('370080;') || hostVal === '40' || /^(任务|Task|Tasks)$/i.test(txt)) {
+        userManuallyChoseMode = true;
         userManuallyChoseChatMode = false;
+        autoModeAppliedForCurrentZeroState = true;
         autoTaskAppliedForCurrentZeroState = true;
+        defaultsState.userManuallyChoseMode = true;
         defaultsState.userManuallyChoseChatMode = false;
         setTimeout(() => {
           inspectCurrentModeAndEffort();
@@ -1186,7 +1751,19 @@
       return;
     }
 
-    // 3. 用户手动在模式菜单中点击了某个思考等级选项（例如手动选了「低」或「中」）-> 标记尊重用户选择
+    // 3. 用户打开了模型菜单 -> 顺便静默采样缓存当前账号下拉菜单中的全部模型项
+    const modeMenuTrigger = target.closest('button[data-test-id="bard-mode-menu-button"], bard-mode-switcher button');
+    if (modeMenuTrigger) {
+      setTimeout(() => {
+        const items = Array.from(
+          document.querySelectorAll('.cdk-overlay-container gem-menu-item[role="menuitemradio"][data-mode-id], bard-mode-switcher gem-menu-item[role="menuitemradio"][data-mode-id]')
+        );
+        recordDiscoveredModelsFromMenu(items);
+      }, 260);
+      return;
+    }
+
+    // 4. 用户手动在模式菜单中点击了某个思考等级选项 -> 标记尊重用户选择
     const effortItem = target.closest('gem-menu-item[role="menuitemradio"][jslog^="323336;"]');
     if (effortItem) {
       userManuallyChoseEffort = true;
@@ -1198,23 +1775,30 @@
       return;
     }
 
-    // 4. 用户手动切换了模型（如从 4 Neon 切到 4 Carbon）-> 若在「对话」模式下且未手动锁死低思考等级，自动为其补选 High Effort
+    // 5. 用户手动切换了模型 -> 缓存模型列表、标记本轮尊重用户模型选择，并在对话模式下按配置补齐思考等级
     const modelItem = target.closest('gem-menu-item[role="menuitemradio"][data-mode-id]');
     if (modelItem) {
-      const pickedTxt = (modelItem.innerText || modelItem.textContent || '').replace(/\s+/g, ' ').trim();
-      userManuallyChoseModel = !/\bNeon\b/i.test(pickedTxt);
+      const allMenuModels = Array.from(
+        document.querySelectorAll('.cdk-overlay-container gem-menu-item[role="menuitemradio"][data-mode-id], bard-mode-switcher gem-menu-item[role="menuitemradio"][data-mode-id]')
+      );
+      recordDiscoveredModelsFromMenu(allMenuModels.length > 0 ? allMenuModels : [modelItem]);
+      const targetModel = getTargetDefaultsCfg().model;
+      userManuallyChoseModel = !doesMenuItemMatchTargetModel(modelItem, targetModel);
+      autoModelAppliedForCurrentZeroState = true;
+      autoNeonAppliedForCurrentZeroState = true;
       defaultsState.userManuallyChoseModel = userManuallyChoseModel;
       effortCheckedPaths.clear();
       setTimeout(() => {
         const info = inspectCurrentModeAndEffort();
+        const targetEffort = getTargetDefaultsCfg().effort;
         if (
-          state.defaultHighEffort &&
+          targetEffort !== 'keep' &&
           !userManuallyChoseEffort &&
           info.convMode === 'CHAT' &&
-          !info.isHighEffortLabel &&
+          info.detectedEffortLevel !== targetEffort &&
           !info.isAutoModelSelected
         ) {
-          applyHighEffortViaMenu('__model_switch__:' + location.pathname);
+          applyEffortViaMenu(targetEffort, '__model_switch__:' + targetEffort + ':' + location.pathname);
         } else {
           renderBadgeText();
         }
@@ -2818,8 +3402,8 @@
       position: 'fixed',
       right: '14px',
       bottom: '50px',
-      width: '332px',
-      maxHeight: '390px',
+      width: '352px',
+      maxHeight: '475px',
       zIndex: '2147483640',
       display: 'flex',
       flexDirection: 'column',
@@ -2947,13 +3531,269 @@
     };
     tracePanelRoot.__quickBtns = [
       makeQuickBtn(() => (state.enabled ? '⚡ 自动确认: 开' : '⏸ 自动确认: 关'), () => state.enabled, () => state.setEnabled(!state.enabled)),
-      makeQuickBtn(() => (state.defaultTaskMode ? 'Task: 开' : 'Task: 关'), () => state.defaultTaskMode, () => state.setDefaultTaskMode(!state.defaultTaskMode)),
-      makeQuickBtn(() => (state.defaultNeonModel ? 'Neon: 开' : 'Neon: 关'), () => state.defaultNeonModel, () => state.setDefaultNeonModel(!state.defaultNeonModel)),
       makeQuickBtn(() => (state.autoFollowBottom ? '⬇ 运行中跟底: 开' : '⬇ 运行中跟底: 关'), () => state.autoFollowBottom, () => state.setAutoFollowBottom(!state.autoFollowBottom)),
+      makeQuickBtn(() => (state.blockDanger ? '🛡 高危拦截: 开' : '🛡 高危拦截: 关'), () => state.blockDanger, () => state.setBlockDanger(!state.blockDanger)),
       makeQuickBtn(() => '⬇ 到最新', () => null, () => state.scrollToLatestNow()),
       makeQuickBtn(() => '🔄 刷新', () => null, () => { location.reload(); }),
     ];
     tracePanelRoot.appendChild(quickBar);
+
+    // ==================== v1.13 默认行为配置卡片（模式 + 模型 + 思考等级，纯 DOM 零 innerHTML 满足 Trusted Types） ====================
+    const defaultsCard = document.createElement('div');
+    Object.assign(defaultsCard.style, {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '6px',
+      padding: '8px 9px',
+      borderRadius: '8px',
+      backgroundColor: 'rgba(255, 255, 255, 0.045)',
+      border: '1px solid rgba(168, 199, 250, 0.18)',
+    });
+
+    const defHeader = document.createElement('div');
+    Object.assign(defHeader.style, {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: '6px',
+    });
+    const defTitle = document.createElement('span');
+    defTitle.textContent = '🎯 默认行为 (新建会话自动选择)';
+    Object.assign(defTitle.style, { fontSize: '11px', fontWeight: '600', color: '#d2e3fc' });
+
+    const applyNowBtn = document.createElement('button');
+    applyNowBtn.type = 'button';
+    applyNowBtn.textContent = '↺ 立即应用';
+    Object.assign(applyNowBtn.style, {
+      border: '1px solid rgba(168, 199, 250, 0.38)',
+      backgroundColor: 'rgba(59, 130, 246, 0.2)',
+      color: '#dbeafe',
+      borderRadius: '6px',
+      padding: '1px 7px',
+      fontSize: '10px',
+      cursor: 'pointer',
+    });
+    applyNowBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.applyDefaultsNow();
+      renderTracePanel();
+    });
+    defHeader.appendChild(defTitle);
+    defHeader.appendChild(applyNowBtn);
+    defaultsCard.appendChild(defHeader);
+
+    const selectorsGrid = document.createElement('div');
+    Object.assign(selectorsGrid.style, {
+      display: 'grid',
+      gridTemplateColumns: '1fr 1.25fr 0.95fr',
+      gap: '5px',
+    });
+
+    const makeLabeledSelect = (labelText) => {
+      const wrap = document.createElement('label');
+      Object.assign(wrap.style, { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: '0' });
+      const cap = document.createElement('span');
+      cap.textContent = labelText;
+      Object.assign(cap.style, { fontSize: '9.5px', color: '#9aa0a6' });
+      const sel = document.createElement('select');
+      Object.assign(sel.style, {
+        width: '100%',
+        borderRadius: '6px',
+        border: '1px solid rgba(255, 255, 255, 0.18)',
+        backgroundColor: '#1b1d24',
+        color: '#e8eaed',
+        padding: '3px 4px',
+        fontSize: '10.5px',
+        outline: 'none',
+        cursor: 'pointer',
+      });
+      sel.addEventListener('click', (e) => e.stopPropagation());
+      wrap.appendChild(cap);
+      wrap.appendChild(sel);
+      selectorsGrid.appendChild(wrap);
+      return sel;
+    };
+
+    const modeSelect = makeLabeledSelect('默认模式');
+    for (const opt of BUILTIN_MODE_OPTIONS) {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.label;
+      modeSelect.appendChild(o);
+    }
+
+    const modelSelect = makeLabeledSelect('默认模型');
+    const effortSelect = makeLabeledSelect('对话思考');
+    for (const opt of BUILTIN_EFFORT_OPTIONS) {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.label;
+      effortSelect.appendChild(o);
+    }
+    defaultsCard.appendChild(selectorsGrid);
+
+    const customModelRow = document.createElement('div');
+    Object.assign(customModelRow.style, {
+      display: 'none',
+      alignItems: 'center',
+      gap: '5px',
+    });
+    const customModelInput = document.createElement('input');
+    customModelInput.type = 'text';
+    customModelInput.placeholder = '输入模型关键字或 16位 data-mode-id';
+    Object.assign(customModelInput.style, {
+      flex: '1',
+      minWidth: '0',
+      borderRadius: '6px',
+      border: '1px solid rgba(255, 255, 255, 0.2)',
+      backgroundColor: '#14161c',
+      color: '#e8eaed',
+      padding: '3px 6px',
+      fontSize: '10.5px',
+      outline: 'none',
+    });
+    const customModelSaveBtn = document.createElement('button');
+    customModelSaveBtn.type = 'button';
+    customModelSaveBtn.textContent = '保存';
+    Object.assign(customModelSaveBtn.style, {
+      border: '1px solid rgba(34, 197, 94, 0.45)',
+      backgroundColor: 'rgba(34, 197, 94, 0.2)',
+      color: '#dcfce7',
+      borderRadius: '6px',
+      padding: '2px 7px',
+      fontSize: '10px',
+      cursor: 'pointer',
+    });
+    const commitCustomModel = () => {
+      const v = customModelInput.value.trim();
+      if (!v) return;
+      state.setDefaultModel(v);
+      refreshModelSelectOptions();
+      syncDefaultsControls();
+    };
+    customModelInput.addEventListener('click', (e) => e.stopPropagation());
+    customModelInput.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        commitCustomModel();
+      }
+    });
+    customModelSaveBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      commitCustomModel();
+    });
+    customModelRow.appendChild(customModelInput);
+    customModelRow.appendChild(customModelSaveBtn);
+    defaultsCard.appendChild(customModelRow);
+
+    const defSummaryNode = document.createElement('div');
+    Object.assign(defSummaryNode.style, {
+      fontSize: '10px',
+      color: '#9aa0a6',
+      display: 'flex',
+      justifyContent: 'space-between',
+      gap: '6px',
+    });
+    defaultsCard.appendChild(defSummaryNode);
+
+    const refreshModelSelectOptions = () => {
+      while (modelSelect.firstChild) modelSelect.removeChild(modelSelect.firstChild);
+      const builtinIds = new Set();
+      for (const key of BUILTIN_MODEL_ORDER) {
+        const spec = BUILTIN_MODEL_SPECS[key];
+        if (spec.modeId) builtinIds.add(spec.modeId);
+        const o = document.createElement('option');
+        o.value = key;
+        o.textContent = spec.optionLabel;
+        modelSelect.appendChild(o);
+      }
+      const extraDiscovered = discoveredModels.filter((m) => m.modeId && !builtinIds.has(m.modeId));
+      if (extraDiscovered.length > 0) {
+        const grp = document.createElement('optgroup');
+        grp.label = '页面已发现模型';
+        for (const m of extraDiscovered) {
+          const o = document.createElement('option');
+          o.value = 'id:' + m.modeId;
+          o.textContent = m.label + (m.sublabel ? ' (' + m.sublabel.slice(0, 10) + ')' : '');
+          grp.appendChild(o);
+        }
+        modelSelect.appendChild(grp);
+      }
+      const curModel = state.defaultsConfig.model;
+      const hasDirectOption = Array.from(modelSelect.options).some((o) => o.value === curModel);
+      if (curModel !== 'keep' && !hasDirectOption) {
+        const customActiveOpt = document.createElement('option');
+        customActiveOpt.value = curModel;
+        customActiveOpt.textContent = '自定义: ' + formatModelChoiceDisplay(curModel);
+        modelSelect.appendChild(customActiveOpt);
+      }
+      const keepOpt = document.createElement('option');
+      keepOpt.value = 'keep';
+      keepOpt.textContent = '保持默认 (不切)';
+      modelSelect.appendChild(keepOpt);
+
+      const customTriggerOpt = document.createElement('option');
+      customTriggerOpt.value = '__custom__';
+      customTriggerOpt.textContent = '✎ 自定义匹配...';
+      modelSelect.appendChild(customTriggerOpt);
+    };
+
+    const syncDefaultsControls = () => {
+      const cfg = state.defaultsConfig;
+      if (document.activeElement !== modeSelect) modeSelect.value = cfg.mode;
+      if (document.activeElement !== effortSelect) effortSelect.value = cfg.effort;
+      if (document.activeElement !== modelSelect && modelSelect.value !== '__custom__') {
+        if (!Array.from(modelSelect.options).some((o) => o.value === cfg.model)) {
+          refreshModelSelectOptions();
+        }
+        modelSelect.value = cfg.model;
+      }
+      if (modelSelect.value !== '__custom__' && document.activeElement !== customModelInput) {
+        const isCustomVal = cfg.model.startsWith('text:') || (cfg.model.startsWith('id:') && !Array.from(modelSelect.options).some((o) => o.value === cfg.model));
+        customModelRow.style.display = isCustomVal ? 'flex' : 'none';
+      }
+      const curModeTxt = defaultsState.currentConversationMode === 'TASK' ? 'Task' : defaultsState.currentConversationMode === 'CHAT' ? 'Chat' : '未知';
+      const curModelTxt = defaultsState.detectedEffortText || '未检出';
+      const manualOverrides = [];
+      if (defaultsState.userManuallyChoseMode) manualOverrides.push('模式');
+      if (defaultsState.userManuallyChoseModel) manualOverrides.push('模型');
+      if (defaultsState.userManuallyChoseEffort) manualOverrides.push('思考');
+      const rightHint = manualOverrides.length > 0
+        ? '本轮手动: ' + manualOverrides.join('/')
+        : '默认: ' + (BUILTIN_MODE_OPTIONS.find((x) => x.value === cfg.mode)?.shortLabel || cfg.mode) + ' · ' + formatModelChoiceDisplay(cfg.model) + (cfg.mode !== 'task' && cfg.effort !== 'keep' ? ' · ' + (BUILTIN_EFFORT_OPTIONS.find((x) => x.value === cfg.effort)?.shortLabel || cfg.effort) : '');
+      defSummaryNode.textContent = '当前: ' + curModeTxt + ' · ' + curModelTxt + '  |  ' + rightHint;
+    };
+
+    modeSelect.addEventListener('change', (e) => {
+      e.stopPropagation();
+      state.setDefaultMode(modeSelect.value);
+      syncDefaultsControls();
+    });
+    modelSelect.addEventListener('change', (e) => {
+      e.stopPropagation();
+      if (modelSelect.value === '__custom__') {
+        customModelRow.style.display = 'flex';
+        const cur = state.defaultsConfig.model;
+        customModelInput.value = cur.startsWith('text:') ? cur.slice(5) : cur.startsWith('id:') ? cur.slice(3) : '';
+        customModelInput.focus();
+        return;
+      }
+      customModelRow.style.display = 'none';
+      state.setDefaultModel(modelSelect.value);
+      syncDefaultsControls();
+    });
+    effortSelect.addEventListener('change', (e) => {
+      e.stopPropagation();
+      state.setDefaultEffort(effortSelect.value);
+      syncDefaultsControls();
+    });
+
+    refreshModelSelectOptions();
+    syncDefaultsControls();
+    tracePanelRoot.__refreshModelSelectOptions = refreshModelSelectOptions;
+    tracePanelRoot.__syncDefaultsControls = syncDefaultsControls;
+    tracePanelRoot.appendChild(defaultsCard);
 
     const grid = document.createElement('div');
     Object.assign(grid.style, { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' });
@@ -3014,6 +3854,9 @@
       for (const qb of tracePanelRoot.__quickBtns) {
         try { qb.__sync(); } catch {}
       }
+    }
+    if (typeof tracePanelRoot.__syncDefaultsControls === 'function') {
+      try { tracePanelRoot.__syncDefaultsControls(); } catch {}
     }
 
     traceKpiElapsedVal.textContent = st.totalElapsedText;
@@ -3954,7 +4797,7 @@
       renderTracePanel(traceSnap);
       return;
     } else {
-      badgeTextNode.textContent = modePrefix + issuePrefix + '待命 v1.12.0 · 已点 ' + state.clickedCount;
+      badgeTextNode.textContent = modePrefix + issuePrefix + '待命 v' + state.version + ' · 已点 ' + state.clickedCount;
       badgeRoot.style.backgroundColor = 'rgba(28, 29, 33, 0.84)';
     }
     renderTracePanel();
@@ -4168,8 +5011,11 @@
     if (isAppRootPage(newPath)) {
       zeroStateEnteredAt = Date.now();
       autoTaskAppliedForCurrentZeroState = false;
+      autoModeAppliedForCurrentZeroState = false;
       autoNeonAppliedForCurrentZeroState = false;
+      autoModelAppliedForCurrentZeroState = false;
       userManuallyChoseChatMode = false;
+      userManuallyChoseMode = false;
       userManuallyChoseEffort = false;
       userManuallyChoseModel = false;
       effortCheckedPaths.clear();
@@ -4492,6 +5338,7 @@
           enabled: state.enabled,
           blockDanger: state.blockDanger,
           autoRefresh: state.autoRefresh,
+          defaultsConfig: { ...state.defaultsConfig },
           defaultHighEffort: state.defaultHighEffort,
           defaultTaskMode: state.defaultTaskMode,
           defaultNeonModel: state.defaultNeonModel,
@@ -4509,15 +5356,21 @@
   let confirmPollIntervalId = null;
   let observer = null;
 
+  const initialDefaultsCfg = loadDefaultsCfg();
+
   const state = {
-    version: '1.12.0',
+    version: '1.13.0',
     tabId,
     enabled: loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED),
     blockDanger: loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER),
     autoRefresh: loadBool(STORAGE_KEY_AUTO_REFRESH, DEFAULT_AUTO_REFRESH),
-    defaultHighEffort: loadBool(STORAGE_KEY_DEFAULT_HIGH_EFFORT, DEFAULT_HIGH_EFFORT),
-    defaultTaskMode: loadBool(STORAGE_KEY_DEFAULT_TASK_MODE, DEFAULT_TASK_MODE),
-    defaultNeonModel: loadBool(STORAGE_KEY_DEFAULT_NEON_MODEL, DEFAULT_NEON_MODEL),
+    defaultsConfig: initialDefaultsCfg,
+    defaultMode: initialDefaultsCfg.mode,
+    defaultModel: initialDefaultsCfg.model,
+    defaultEffort: initialDefaultsCfg.effort,
+    defaultHighEffort: initialDefaultsCfg.effort === 'high',
+    defaultTaskMode: initialDefaultsCfg.mode === 'task',
+    defaultNeonModel: initialDefaultsCfg.model === 'neon',
     autoFollowBottom: loadBool(STORAGE_KEY_AUTO_FOLLOW_BOTTOM, DEFAULT_AUTO_FOLLOW_BOTTOM),
     badgeVisible: loadBool(STORAGE_KEY_BADGE_VISIBLE, DEFAULT_BADGE_VISIBLE),
     tabIndicator: loadBool(STORAGE_KEY_TAB_INDICATOR, DEFAULT_TAB_INDICATOR),
@@ -4640,46 +5493,66 @@
       renderBadgeText();
       return state.autoRefresh;
     },
-    setDefaultHighEffort(on) {
-      state.defaultHighEffort = !!on;
-      try {
-        localStorage.setItem(STORAGE_KEY_DEFAULT_HIGH_EFFORT, state.defaultHighEffort ? '1' : '0');
-      } catch {}
-      if (state.defaultHighEffort) {
+    setDefaultsConfig(partial, { applyNow = true } = {}) {
+      const prev = state.defaultsConfig || loadDefaultsCfg();
+      const next = persistDefaultsCfg({ ...prev, ...(partial || {}) });
+      state.defaultsConfig = next;
+      state.defaultMode = next.mode;
+      state.defaultModel = next.model;
+      state.defaultEffort = next.effort;
+      state.defaultTaskMode = next.mode === 'task';
+      state.defaultNeonModel = next.model === 'neon';
+      state.defaultHighEffort = next.effort === 'high';
+
+      if (partial && Object.prototype.hasOwnProperty.call(partial, 'mode') && next.mode !== 'keep') {
+        userManuallyChoseMode = false;
+        userManuallyChoseChatMode = false;
+        autoModeAppliedForCurrentZeroState = false;
+        autoTaskAppliedForCurrentZeroState = false;
+      }
+      if (partial && Object.prototype.hasOwnProperty.call(partial, 'model') && next.model !== 'keep') {
+        userManuallyChoseModel = false;
+        autoModelAppliedForCurrentZeroState = false;
+        autoNeonAppliedForCurrentZeroState = false;
+        if (applyNow) forceApplyDefaultsOnce = true;
+      }
+      if (partial && Object.prototype.hasOwnProperty.call(partial, 'effort') && next.effort !== 'keep') {
         userManuallyChoseEffort = false;
         effortCheckedPaths.clear();
-        scheduleEnsureDefaults(100);
+      }
+      if (applyNow && (next.mode !== 'keep' || next.model !== 'keep' || next.effort !== 'keep')) {
+        forceApplyDefaultsOnce = true;
+        scheduleEnsureDefaults(80);
       }
       broadcastConfigSync();
       renderBadgeText();
+      return { ...state.defaultsConfig };
+    },
+    getDefaultsConfig() {
+      return { ...state.defaultsConfig };
+    },
+    getDiscoveredModels() {
+      return discoveredModels.map((m) => ({ ...m }));
+    },
+    setDefaultMode(modeChoice) {
+      return state.setDefaultsConfig({ mode: modeChoice }).mode;
+    },
+    setDefaultModel(modelChoice) {
+      return state.setDefaultsConfig({ model: modelChoice }).model;
+    },
+    setDefaultEffort(effortChoice) {
+      return state.setDefaultsConfig({ effort: effortChoice }).effort;
+    },
+    setDefaultHighEffort(on) {
+      state.setDefaultsConfig({ effort: on ? 'high' : 'keep' });
       return state.defaultHighEffort;
     },
     setDefaultTaskMode(on) {
-      state.defaultTaskMode = !!on;
-      try {
-        localStorage.setItem(STORAGE_KEY_DEFAULT_TASK_MODE, state.defaultTaskMode ? '1' : '0');
-      } catch {}
-      if (state.defaultTaskMode) {
-        userManuallyChoseChatMode = false;
-        autoTaskAppliedForCurrentZeroState = false;
-        scheduleEnsureDefaults(100);
-      }
-      broadcastConfigSync();
-      renderBadgeText();
+      state.setDefaultsConfig({ mode: on ? 'task' : 'keep' });
       return state.defaultTaskMode;
     },
     setDefaultNeonModel(on) {
-      state.defaultNeonModel = !!on;
-      try {
-        localStorage.setItem(STORAGE_KEY_DEFAULT_NEON_MODEL, state.defaultNeonModel ? '1' : '0');
-      } catch {}
-      if (state.defaultNeonModel) {
-        userManuallyChoseModel = false;
-        autoNeonAppliedForCurrentZeroState = false;
-        scheduleEnsureDefaults(100);
-      }
-      broadcastConfigSync();
-      renderBadgeText();
+      state.setDefaultsConfig({ model: on ? 'neon' : 'keep' });
       return state.defaultNeonModel;
     },
     setAutoFollowBottom(on) {
@@ -4705,11 +5578,15 @@
     },
     applyDefaultsNow() {
       userManuallyChoseChatMode = false;
+      userManuallyChoseMode = false;
       userManuallyChoseEffort = false;
       userManuallyChoseModel = false;
       autoTaskAppliedForCurrentZeroState = false;
+      autoModeAppliedForCurrentZeroState = false;
       autoNeonAppliedForCurrentZeroState = false;
+      autoModelAppliedForCurrentZeroState = false;
       effortCheckedPaths.clear();
+      forceApplyDefaultsOnce = true;
       ensureConversationDefaults();
       return defaultsState;
     },
@@ -4864,8 +5741,14 @@
         enabled: state.enabled,
         blockDanger: state.blockDanger,
         autoRefresh: state.autoRefresh,
+        defaultsConfig: { ...state.defaultsConfig },
+        defaultMode: state.defaultMode,
+        defaultModel: state.defaultModel,
+        defaultEffort: state.defaultEffort,
         defaultHighEffort: state.defaultHighEffort,
         defaultTaskMode: state.defaultTaskMode,
+        defaultNeonModel: state.defaultNeonModel,
+        discoveredModels: state.getDiscoveredModels(),
         badgeVisible: state.badgeVisible,
         tabIndicator: state.tabIndicator,
         tabIndicatorState: state.getTabIndicatorState(),
@@ -4902,9 +5785,26 @@
     if (instanceDisposed || !e || !e.key) return;
     if (e.key === STORAGE_KEY_ENABLED) state.enabled = loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED);
     else if (e.key === STORAGE_KEY_BLOCK_DANGER) state.blockDanger = loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER);
-    else if (e.key === STORAGE_KEY_DEFAULT_HIGH_EFFORT) state.defaultHighEffort = loadBool(STORAGE_KEY_DEFAULT_HIGH_EFFORT, DEFAULT_HIGH_EFFORT);
-    else if (e.key === STORAGE_KEY_DEFAULT_TASK_MODE) state.defaultTaskMode = loadBool(STORAGE_KEY_DEFAULT_TASK_MODE, DEFAULT_TASK_MODE);
-    else if (e.key === STORAGE_KEY_DEFAULT_NEON_MODEL) state.defaultNeonModel = loadBool(STORAGE_KEY_DEFAULT_NEON_MODEL, DEFAULT_NEON_MODEL);
+    else if (
+      e.key === STORAGE_KEY_DEFAULTS_CFG ||
+      e.key === STORAGE_KEY_DEFAULT_HIGH_EFFORT ||
+      e.key === STORAGE_KEY_DEFAULT_TASK_MODE ||
+      e.key === STORAGE_KEY_DEFAULT_NEON_MODEL
+    ) {
+      const next = loadDefaultsCfg();
+      state.defaultsConfig = next;
+      state.defaultMode = next.mode;
+      state.defaultModel = next.model;
+      state.defaultEffort = next.effort;
+      state.defaultTaskMode = next.mode === 'task';
+      state.defaultNeonModel = next.model === 'neon';
+      state.defaultHighEffort = next.effort === 'high';
+    } else if (e.key === STORAGE_KEY_DISCOVERED_MODELS) {
+      discoveredModels = loadDiscoveredModels();
+      if (tracePanelRoot && typeof tracePanelRoot.__refreshModelSelectOptions === 'function') {
+        try { tracePanelRoot.__refreshModelSelectOptions(); } catch {}
+      }
+    }
     else if (e.key === STORAGE_KEY_AUTO_FOLLOW_BOTTOM) state.autoFollowBottom = loadBool(STORAGE_KEY_AUTO_FOLLOW_BOTTOM, DEFAULT_AUTO_FOLLOW_BOTTOM);
     else if (e.key === STORAGE_KEY_BADGE_VISIBLE) state.badgeVisible = loadBool(STORAGE_KEY_BADGE_VISIBLE, DEFAULT_BADGE_VISIBLE);
     else if (e.key === STORAGE_KEY_TAB_INDICATOR) state.tabIndicator = loadBool(STORAGE_KEY_TAB_INDICATOR, DEFAULT_TAB_INDICATOR);
@@ -4931,8 +5831,21 @@
         state.enabled = !!msg.enabled;
         state.blockDanger = !!msg.blockDanger;
         state.autoRefresh = !!msg.autoRefresh;
-        if (msg.defaultHighEffort !== undefined) state.defaultHighEffort = !!msg.defaultHighEffort;
-        if (msg.defaultTaskMode !== undefined) state.defaultTaskMode = !!msg.defaultTaskMode;
+        if (msg.defaultsConfig && typeof msg.defaultsConfig === 'object') {
+          const next = sanitizeDefaultsCfg(msg.defaultsConfig);
+          state.defaultsConfig = next;
+          state.defaultMode = next.mode;
+          state.defaultModel = next.model;
+          state.defaultEffort = next.effort;
+          state.defaultTaskMode = next.mode === 'task';
+          state.defaultNeonModel = next.model === 'neon';
+          state.defaultHighEffort = next.effort === 'high';
+        } else {
+          if (msg.defaultHighEffort !== undefined) state.defaultHighEffort = !!msg.defaultHighEffort;
+          if (msg.defaultTaskMode !== undefined) state.defaultTaskMode = !!msg.defaultTaskMode;
+          if (msg.defaultNeonModel !== undefined) state.defaultNeonModel = !!msg.defaultNeonModel;
+        }
+        if (msg.autoFollowBottom !== undefined) state.autoFollowBottom = !!msg.autoFollowBottom;
         state.badgeVisible = !!msg.badgeVisible;
         if (msg.tabIndicator !== undefined) state.tabIndicator = !!msg.tabIndicator;
         state.refreshConfig = sanitizeRefreshCfg(msg.refreshConfig);
