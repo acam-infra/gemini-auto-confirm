@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Confirm (Tasks / MCP)
 // @namespace    https://gemini.google.com/
-// @version      1.11.0
-// @description  Full-Auto Gemini Web Task Mode assistant (v1.11): Swarm multi-card sequential drain queue, per-card/button collision-free fingerprints, swallowed-click safe retry with pointer fallback, full Light+Shadow DOM & dialog/overlay discovery
+// @version      1.12.0
+// @description  Full-Auto Gemini Web Task Mode assistant (v1.12): Swarm unmount-stable node fingerprints, background-throttle-proof queue drain, <action-card> & remy-subagents-status-row auto-expand, full pointer+mouse dispatch, route-safe lifecycle & scoped verification
 // @match        https://gemini.google.com/*
 // @grant        none
 // @run-at       document-idle
@@ -120,7 +120,8 @@
 
   // 连点风暴熔断与前台用户活跃保护阈值 (v1.1 新增)
   const CLICK_STORM_WINDOW_MS = 30000;            // 30s 滑动窗口
-  const CLICK_STORM_MAX_COUNT = 120;              // 放宽并发点击上限，避免多工具并行弹窗误熔断
+  const CLICK_STORM_MAX_COUNT = 180;              // v1.12: 放宽并发点击上限以适配高并发 Swarm 爆发，同时于派发侧记账防死循环
+  const SUBAGENT_EXPAND_COOLDOWN_MS = 12000;      // v1.12: Swarm 阻塞子智能体行自动展开冷却 12s
   const MAX_CLICKS_PER_RUN = 999999;              // 单次任务不设点击总数上限，全程 100% 自动确认
   const FAST_CONFIRM_POLL_MS = 1200;              // 1.2s 高频主动确认巡检，防止 DOM 漏触发 MutationObserver
   const USER_ACTIVE_MENU_SUPPRESS_MS = 10000;     // 用户最近 10s 有真实输入/点击或聚焦输入框时，禁止自动弹菜单切模式
@@ -133,11 +134,19 @@
   const unverifiedClickedFingerprints = new Map(); // fp -> failCount (Layer 2 feedback verification)
   const confirmRetryCounts = new Map();            // v1.11: fp -> retryCount (仅在按钮仍保持可点时递增)
   const confirmRetryTimers = new Map();            // v1.11: fp -> timeoutId
-  const confirmClickQueue = [];                    // v1.11: Swarm 多卡顺序派发队列 [{ card, btn, fp }]
+  const confirmVerifyTimers = new Set();           // v1.12: 追踪所有活跃 pollConfirmVerify 定时器以便路由切换/卸载清理
+  const confirmClickQueue = [];                    // v1.11: Swarm 多卡顺序派发队列 [{ card, btn, fp, btnSig }]
   const queuedConfirmButtons = new WeakSet();      // v1.11: 已入队待点击的 button 引用
+  const cardNodeIds = new WeakMap();               // v1.12: DOM 节点级单调 ID（免疫兄弟卡片卸载导致的序号位移碰撞）
+  const btnNodeIds = new WeakMap();                // v1.12: 按钮节点级单调 ID
+  const subagentExpandCooldowns = new WeakMap();   // v1.12: remy-subagents-status-row 自动展开冷却时间戳
+  let nextLiveNodeId = 1;
   let confirmQueueDraining = false;
+  let activeDrainItem = null;                      // v1.12: 当前正在排空验证的卡片项（用于后台节流逃逸）
+  let activeDrainStartedAt = 0;
   let confirmQueuePaceTimer = null;
   let confirmQueueFollowupTimer = null;
+  let routeGeneration = 0;                         // v1.12: 路由/重置代数令牌，阻断跨会话回调污染
   const recentClickTimestamps = [];
   let circuitBreakerTripped = false;
   let circuitBreakerReason = '';
@@ -160,10 +169,10 @@
       lastEditorKeyTs = Date.now();
     }
   }
-  window.addEventListener('keydown', (e) => { markUserInteraction(); markEditorTypingIfApplicable(e); }, { capture: true, passive: true });
+  window.addEventListener('keydown', (e) => { if (e && e.isTrusted) markUserInteraction(); markEditorTypingIfApplicable(e); }, { capture: true, passive: true });
   window.addEventListener('input', markEditorTypingIfApplicable, { capture: true, passive: true });
   window.addEventListener('mousedown', (e) => { if (e && e.isTrusted) markUserInteraction(); }, { capture: true, passive: true });
-  window.addEventListener('wheel', markUserInteraction, { capture: true, passive: true });
+  window.addEventListener('wheel', (e) => { if (e && e.isTrusted) markUserInteraction(); }, { capture: true, passive: true });
   window.addEventListener('pointerdown', (e) => { if (e && e.isTrusted) markUserInteraction(); }, { capture: true, passive: true });
 
   // 零状态（/app 新建页）专用输入防打扰：仅在用户已有草稿、刚在输入框按键或选中文本时避让，
@@ -364,24 +373,50 @@
     return Math.max(minFloor, Math.round(capped + delta));
   }
 
+  let animRescanTimer = null;
+  function scheduleAnimationRescan() {
+    if (instanceDisposed || animRescanTimer) return;
+    animRescanTimer = setTimeout(() => {
+      animRescanTimer = null;
+      if (!instanceDisposed && state && state.enabled && typeof scheduleScan === 'function') {
+        scheduleScan(3);
+      }
+    }, 260);
+  }
+
   function isElementVisible(el) {
     if (!el || !el.isConnected) return false;
-    if (el.closest('[hidden], [aria-hidden="true"], .ng-hide')) return false;
+    if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"], .ng-hide')) return false;
 
     let cur = el;
     let depth = 0;
-    while (cur && cur !== document.documentElement && depth < 6) {
-      const st = getComputedStyle(cur);
-      if (
-        st.display === 'none' ||
-        st.visibility === 'hidden' ||
-        st.opacity === '0' ||
-        st.maxHeight === '0px' ||
-        (depth === 0 && st.pointerEvents === 'none')
-      ) {
-        return false;
+    while (cur && cur !== document.documentElement && depth < 16) {
+      if (cur.nodeType === 1) {
+        if (cur.hasAttribute && (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true')) return false;
+        const st = getComputedStyle(cur);
+        if (
+          st.display === 'none' ||
+          st.visibility === 'hidden' ||
+          (depth === 0 && st.pointerEvents === 'none')
+        ) {
+          return false;
+        }
+        if (st.opacity === '0' || st.maxHeight === '0px') {
+          try {
+            if (typeof cur.getAnimations === 'function' && cur.getAnimations().length > 0) {
+              scheduleAnimationRescan();
+            }
+          } catch {}
+          return false;
+        }
       }
-      cur = cur.parentElement;
+      const nextParent = cur.parentElement;
+      if (nextParent) {
+        cur = nextParent;
+      } else {
+        const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
+        cur = root && root.host ? root.host : null;
+      }
       depth += 1;
     }
 
@@ -434,8 +469,8 @@
     } catch {}
   }
 
-  // v1.11: Light DOM + 浅层 open shadowRoot 全量合并查询（修复 Light DOM 存在旧置灰卡时跳过 Shadow DOM 的盲区）
-  function queryAllWithShallowShadow(root, selector, maxDepth = 2) {
+  // v1.12: Light DOM + 多层 open shadowRoot 全量合并查询（默认 depth=4，覆盖任意 open shadowRoot 宿主）
+  function queryAllWithShallowShadow(root, selector, maxDepth = 4) {
     if (!root || typeof root.querySelectorAll !== 'function') return [];
     const seen = new Set();
     const results = [];
@@ -456,7 +491,7 @@
       const all = node.querySelectorAll('*');
       for (let i = 0; i < all.length; i++) {
         const el = all[i];
-        if (el.tagName && el.tagName.includes('-') && el.shadowRoot) {
+        if (el.shadowRoot) {
           addMatches(el.shadowRoot);
           walk(el.shadowRoot, depth + 1);
         }
@@ -466,26 +501,35 @@
     return results;
   }
 
-  // v1.11: Swarm 多卡无碰撞指纹（锚定回复轮次 + 轮内卡片序号 + 卡内按钮序号 + 全文哈希，避免同轮多张同名/同模板卡片互锁）
-  const CARD_ORDINAL_SELECTOR = 'remy-confirmation-card-v2, remy-confirmation-card, tool-confirmation-card, confirmation-card, mcp-consent-card, actuation-consent-card, agentic-confirmation-widget';
-  function getCardFingerprint(card, btn, idxWithinType = 0, btnIdxInCard = 0) {
-    const container = card || btn;
-    const respEl = container && typeof container.closest === 'function' ? container.closest('model-response') : null;
-    let turnIdx = -1;
-    let cardOrdinal = idxWithinType;
-    if (respEl) {
-      const allResps = Array.from(document.querySelectorAll('model-response'));
-      turnIdx = allResps.indexOf(respEl);
-      if (card) {
-        const sameTurnCards = queryAllWithShallowShadow(respEl, CARD_ORDINAL_SELECTOR, 2);
-        const foundIdx = sameTurnCards.indexOf(card);
-        if (foundIdx >= 0) cardOrdinal = foundIdx;
-      }
-    } else if (card) {
-      const docCards = queryAllWithShallowShadow(document, CARD_ORDINAL_SELECTOR, 2);
-      const foundIdx = docCards.indexOf(card);
-      if (foundIdx >= 0) cardOrdinal = foundIdx;
+  function getStableNodeId(node, map) {
+    if (!node || (typeof node !== 'object' && typeof node !== 'function')) return 0;
+    let id = map.get(node);
+    if (!id) {
+      id = nextLiveNodeId++;
+      map.set(node, id);
     }
+    return id;
+  }
+
+  function findClosestAcrossShadow(el, selector) {
+    let cur = el;
+    let hops = 0;
+    while (cur && hops < 12) {
+      if (typeof cur.closest === 'function') {
+        const found = cur.closest(selector);
+        if (found) return found;
+      }
+      const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
+      cur = root && root.host ? root.host : null;
+      hops += 1;
+    }
+    return null;
+  }
+
+  // v1.12: Swarm 卸载免疫指纹（以稳定 DOM 属性或 WeakMap 节点 ID 锚定实例身份，彻底消除 C0 卸载后 C1 序号左移碰撞 10 分钟锁）
+  const CARD_ORDINAL_SELECTOR = 'remy-confirmation-card-v2, remy-confirmation-card, tool-confirmation-card, confirmation-card, mcp-consent-card, actuation-consent-card, agentic-confirmation-widget';
+  function getCardFingerprint(card, btn, _idxWithinType = 0, btnIdxInCard = 0) {
+    const container = card || btn;
     let norm = '';
     try {
       const clone = container.cloneNode(true);
@@ -499,9 +543,17 @@
     }
     const contentSig = norm.length + ':' + hashString(norm);
     const tag = (card?.tagName || 'CARD').toLowerCase();
-    const cardDomId = (card && card.getAttribute && (card.getAttribute('id') || card.getAttribute('data-card-id'))) || '';
+    const cardDomId =
+      (card && card.getAttribute && (
+        card.getAttribute('data-card-id') ||
+        card.getAttribute('data-request-id') ||
+        card.getAttribute('data-tool-call-id') ||
+        card.getAttribute('id')
+      )) || '';
+    const cardInstanceKey = cardDomId ? ('ID:' + cardDomId) : ('N:' + getStableNodeId(card || btn, cardNodeIds));
+    const btnInstanceKey = btn ? ('BN:' + getStableNodeId(btn, btnNodeIds)) : ('B:' + btnIdxInCard);
     const btnSig = btn?.getAttribute('data-test-id') || extractCleanButtonText(btn) || btn?.getAttribute('aria-label') || 'btn';
-    return location.pathname + '|T' + turnIdx + '|C' + cardOrdinal + (cardDomId ? ':' + cardDomId : '') + '|B' + btnIdxInCard + '|' + tag + '|' + hashString(btnSig) + '|' + contentSig;
+    return location.pathname + '|' + cardInstanceKey + '|' + btnInstanceKey + '|' + tag + '|' + hashString(btnSig) + '|' + contentSig;
   }
 
   // v1.10: Action Ledger 状态机（pending / confirmed / unknown，单 Key 会话存储 + 自动 GC + 跨 Tab 同步）
@@ -1182,7 +1234,7 @@
 
   const REJECT_BTN_RE = /(?:^|\b)(?:deny|reject|cancel|disallow|decline|don't\s+allow|never|close|dismiss)(?:\b|$)|^(?:否|不，谢谢|不用了)$|(?:拒绝|不允许|取消|关闭)/i;
   const NON_CONFIRM_UI_BTN_RE = /(?:^|\b)(?:show\s+more|show\s+less|view\s+more|view\s+less|collapse|expand|copy|details|hide|more\s+options|feedback|learn\s+more)(?:\b|$)|(?:收起文字|展开文字|收起|展开|查看更多|查看更少|显示更多|显示更少|查看详情|隐藏详情|复制|拷贝|更多选项|反馈|了解更多)/i;
-  const CONFIRM_ACTION_RE = /(?:^|\b)(?:allow(?:\s+once)?|always\s+allow|continue|confirm|run|execute|send|create|update|save|yes|proceed|approve|start|let'?s\s+go|accept|ok|okay|submit|apply|authorize|connect|retry)(?:\b|$)|^(?:允许|允许一次|始终允许|继续|确认|运行|执行|发送|创建|更新|保存|是|同意|好|开始|连接|授权|批准|提交|重试)$|(?:允许|继续|确认|运行|执行|授权|批准|同意)/i;
+  const CONFIRM_ACTION_RE = /(?:^|\b)(?:allow(?:\s+once|\s+all)?|always\s+allow|continue|confirm|run(?:\s+all)?|execute|send|create|update|save|yes|proceed(?:\s+all)?|approve(?:\s+all)?|resume|launch|unblock|start|let'?s\s+go|accept(?:\s+all)?|ok|okay|submit|apply|authorize|connect|retry)(?:\b|$)|^(?:允许|允许一次|始终允许|全部允许|继续|继续执行|确认|全部确认|运行|执行|发送|创建|更新|保存|是|同意|好|开始|连接|授权|批准|全部批准|恢复|放行|提交|重试)$|(?:允许|继续|确认|运行|执行|授权|批准|同意|恢复|放行)/i;
 
   function extractCleanButtonText(btn) {
     if (!btn) return '';
@@ -1238,17 +1290,20 @@
     return true;
   }
 
-  // v1.10: 默认单次原生 el.click()（杜绝 Angular Material / jsaction 5事件连发双触发与 (0,0) 坐标问题）
-  // 仅在幂等动作二次重试或非原生 [role="button"] 时按真实中心坐标回退 pointerdown -> pointerup -> click
+  // v1.12: 默认单次原生 el.click()（配 focus({ preventScroll: true }) 与 block:'center' 居中滚动防遮挡）；
+  // 二次重试或非原生 [role="button"] 时派发完整 Angular Material / MatRipple 序列：pointerdown -> mousedown -> pointerup -> mouseup -> click
   function dispatchRobustClick(btn, { fallbackPointer = false, scroll = true } = {}) {
     if (!btn || !btn.isConnected) return false;
     if (scroll) {
       try {
         if (!document.hidden && !isUserActivelyTypingOrInteracting(5000) && typeof btn.scrollIntoView === 'function') {
-          btn.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+          btn.scrollIntoView({ block: 'center', behavior: 'instant' });
         }
       } catch {}
     }
+    try {
+      if (typeof btn.focus === 'function') btn.focus({ preventScroll: true });
+    } catch {}
     const isNativeButton = (btn.tagName || '').toUpperCase() === 'BUTTON';
     if (!fallbackPointer && isNativeButton) {
       btn.click();
@@ -1256,9 +1311,10 @@
     }
     try {
       const rect = typeof btn.getBoundingClientRect === 'function' ? btn.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+      const hasRect = rect.width > 0 && rect.height > 0;
       const coords = {
-        clientX: Math.round(rect.left + rect.width / 2),
-        clientY: Math.round(rect.top + rect.height / 2),
+        clientX: hasRect ? Math.round(rect.left + rect.width / 2) : 0,
+        clientY: hasRect ? Math.round(rect.top + rect.height / 2) : 0,
         bubbles: true,
         cancelable: true,
         composed: true,
@@ -1267,48 +1323,140 @@
       };
       if (typeof PointerEvent === 'function') {
         btn.dispatchEvent(new PointerEvent('pointerdown', { ...coords, buttons: 1, isPrimary: true, pointerType: 'mouse' }));
+      }
+      if (typeof MouseEvent === 'function') {
+        btn.dispatchEvent(new MouseEvent('mousedown', { ...coords, buttons: 1, detail: 1 }));
+      }
+      if (typeof PointerEvent === 'function') {
         btn.dispatchEvent(new PointerEvent('pointerup', { ...coords, buttons: 0, isPrimary: true, pointerType: 'mouse' }));
       }
-      if (isNativeButton) {
+      if (typeof MouseEvent === 'function') {
+        btn.dispatchEvent(new MouseEvent('mouseup', { ...coords, buttons: 0, detail: 1 }));
+      }
+      if (isNativeButton && typeof btn.click === 'function') {
         btn.click();
-      } else {
+      } else if (typeof MouseEvent === 'function') {
         btn.dispatchEvent(new MouseEvent('click', { ...coords, buttons: 0, detail: 1 }));
+      } else if (typeof btn.click === 'function') {
+        btn.click();
       }
       return true;
     } catch {
-      btn.click();
-      return true;
+      if (typeof btn.click === 'function') {
+        btn.click();
+        return true;
+      }
+      return false;
     }
   }
 
   let lastDangerBlockedCount = 0;
 
+  const SUBAGENT_BLOCKED_TEXT_RE = /(?:需要(?:确认|审批|授权|操作|输入|批准)|等待(?:确认|审批|授权|批准)|已暂停|受阻|needs?\s+(?:approval|confirmation|input|action|attention)|waiting\s+for\s+(?:approval|confirmation|permission)|blocked|action\s+required)/i;
+  const SUBAGENT_RUNNING_TEXT_RE = /(?:正在运行|运行中|执行中|处理中|思考中|running|in\s+progress|working|executing)/i;
+  const SUBAGENT_DONE_TEXT_RE = /(?:所有子智能体均已完成|已完成|all\s+subagents?\s+(?:completed|done|finished)|completed|finished)/i;
+
+  function parseSubagentsStatusRows(root = document) {
+    const rows = queryAllWithShallowShadow(root, 'remy-subagents-status-row', 4);
+    let running = 0;
+    let blocked = 0;
+    let completed = 0;
+    const blockedRows = [];
+    for (const row of rows) {
+      const txt = (row.innerText || row.textContent || '').replace(/\s+/g, ' ').trim();
+      const hasSpinner = !!queryAllWithShallowShadow(row, 'mat-progress-spinner, mat-spinner, mat-progress-bar, .thinking-dots-animation, [aria-busy="true"]', 3).length;
+      const hasCheckIcon = !!queryAllWithShallowShadow(row, '[fonticonname="check_circle"], [fonticon="check_circle"], [data-mat-icon-name="check_circle"]', 3).length;
+      const hasWarnIcon = !!queryAllWithShallowShadow(row, '[fonticonname*="warning"], [fonticonname*="error"], [fonticonname*="pause"], [fonticonname*="pending"], [data-mat-icon-name*="warning"], [data-mat-icon-name*="pause"]', 3).length;
+      if (SUBAGENT_BLOCKED_TEXT_RE.test(txt) || (hasWarnIcon && !SUBAGENT_DONE_TEXT_RE.test(txt))) {
+        blocked += 1;
+        blockedRows.push(row);
+      } else if (hasSpinner || (SUBAGENT_RUNNING_TEXT_RE.test(txt) && !SUBAGENT_DONE_TEXT_RE.test(txt))) {
+        running += 1;
+      } else if (hasCheckIcon || SUBAGENT_DONE_TEXT_RE.test(txt)) {
+        completed += 1;
+      }
+    }
+    return { total: rows.length, running, blocked, completed, rows, blockedRows };
+  }
+
+  function tryExpandBlockedSubagentRows() {
+    if (!state.enabled || isUserActivelyTypingOrInteracting(3000)) return 0;
+    const subInfo = parseSubagentsStatusRows(document);
+    if (subInfo.blockedRows.length === 0) return 0;
+    const now = Date.now();
+    let expanded = 0;
+    for (const row of subInfo.blockedRows) {
+      const lastTs = subagentExpandCooldowns.get(row) || 0;
+      if (now - lastTs < SUBAGENT_EXPAND_COOLDOWN_MS) continue;
+      // 仅在行内或附近存在可展开触发器时点击展开，避免误触其他无关按钮
+      const trigger =
+        queryAllWithShallowShadow(row, 'button[aria-expanded="false"], [role="button"][aria-expanded="false"]', 3)[0] ||
+        queryAllWithShallowShadow(row, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 3).find(
+          (b) => !isExplicitRejectOrCancelButton(b) && isElementVisible(b)
+        ) ||
+        null;
+      if (trigger && isElementVisible(trigger)) {
+        subagentExpandCooldowns.set(row, now);
+        console.log('[Gemini Auto-Confirm v1.12] expanding blocked remy-subagents-status-row to reveal confirmation card');
+        try {
+          dispatchRobustClick(trigger, { fallbackPointer: false, scroll: false });
+          expanded += 1;
+        } catch {}
+      }
+    }
+    return expanded;
+  }
+
   function collectConfirmButtonsInCard(card, isBroadActionCard) {
-    const allBtns = queryAllWithShallowShadow(card, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 2).filter(
+    const allBtns = queryAllWithShallowShadow(card, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 4).filter(
       (b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !isExplicitRejectOrCancelButton(b)
     );
     if (allBtns.length === 0) return [];
 
-    // 优先收集所有显式确认按钮（支持单卡/Swarm 批卡内存在多个独立允许按钮）
-    const byJslog = allBtns.filter((b) => (b.getAttribute('jslog') || '').startsWith('329110;'));
-    if (byJslog.length > 0) return byJslog;
+    // v1.12: 并集收集全部显式确认按钮（jslog 329110 + split 主按钮 + 安全确认文案），防止 Swarm 混合批卡提前 return 遗漏兄弟按钮
+    const matched = [];
+    const seen = new Set();
+    const addUnique = (list) => {
+      for (const b of list) {
+        if (b && !seen.has(b)) {
+          seen.add(b);
+          matched.push(b);
+        }
+      }
+    };
 
-    const bySplit = allBtns.filter((b) => b.closest('confirmation-split-button .confirmation-primary-button, confirmation-split-button'));
-    if (bySplit.length > 0) return bySplit;
+    const byJslog = allBtns.filter((b) => (b.getAttribute('jslog') || '').startsWith('329110;'));
+    addUnique(byJslog);
+
+    const bySplitPrimary = allBtns.filter((b) => b.closest('confirmation-split-button .confirmation-primary-button'));
+    addUnique(bySplitPrimary);
+    if (bySplitPrimary.length === 0) {
+      const bySplit = allBtns.filter((b) =>
+        b.closest('confirmation-split-button') &&
+        b.getAttribute('aria-haspopup') !== 'menu' &&
+        !b.hasAttribute('aria-expanded')
+      );
+      addUnique(bySplit);
+    }
 
     const bySafeText = allBtns.filter((b) => isSafeConfirmButtonText(b));
-    if (bySafeText.length > 0) return bySafeText;
+    addUnique(bySafeText);
+
+    if (matched.length > 0) return matched;
 
     if (!isBroadActionCard) {
       const primaries = queryAllWithShallowShadow(
         card,
         '.primary-button button:not([disabled]), button.primary-button:not([disabled]), button[color="primary"]:not([disabled]), button.mat-primary:not([disabled]), button[mat-flat-button]:not([disabled])',
-        2
+        4
       ).filter((b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !isExplicitRejectOrCancelButton(b));
       if (primaries.length > 0) return primaries;
     }
     return [];
   }
+
+  const DIALOG_SECONDARY_BTN_RE = /(?:^|)(?:deny|reject|cancel|disallow|decline|don't\s+allow|never|close|dismiss|stop|skip|not\s+now|later)(?:|$)|(?:拒绝|不允许|取消|关闭|停止|跳过|稍后|暂不|以后再说)/i;
+  const DIALOG_CONFIRM_CONTEXT_RE = /(?:confirm|allow|approve|permission|authorize|continue|tool|command|execute|subagent|agent|确认|允许|批准|授权|权限|继续|执行|工具|命令|子智能体)/i;
 
   function findConfirmButtons() {
     const candidates = [];
@@ -1316,10 +1464,10 @@
     const seenBtns = new Set();
 
     const specificCardSelector = 'remy-confirmation-card-v2, remy-confirmation-card, tool-confirmation-card, confirmation-card';
-    const specificCards = queryAllWithShallowShadow(document, specificCardSelector, 2);
-    // 宽泛 .attachment-container.action-card 仅在内部不含已知专用确认卡时作为兜底，防止父子重复扫描
-    const broadCards = queryAllWithShallowShadow(document, '.attachment-container.action-card', 2).filter(
-      (card) => !(card.matches && card.matches(specificCardSelector)) && queryAllWithShallowShadow(card, specificCardSelector, 2).length === 0
+    const specificCards = queryAllWithShallowShadow(document, specificCardSelector, 4);
+    // v1.12: 同步覆盖裸 <action-card> 自定义元素与 .attachment-container.action-card（排除内部已有专用确认卡的容器防父子重复）
+    const broadCards = queryAllWithShallowShadow(document, '.attachment-container.action-card, action-card', 4).filter(
+      (card) => !(card.matches && card.matches(specificCardSelector)) && queryAllWithShallowShadow(card, specificCardSelector, 4).length === 0
     );
 
     const scanCardList = (cards, isBroadActionCard) => {
@@ -1332,10 +1480,11 @@
         matchedBtns.forEach((btn, bIdx) => {
           if (!btn || seenBtns.has(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true' || isExplicitRejectOrCancelButton(btn)) return;
           const fp = getCardFingerprint(card, btn, idx, bIdx);
-          // 宽泛 .attachment-container.action-card 强制要求安全确认文案
+          const btnSig = btn.getAttribute('data-test-id') || extractCleanButtonText(btn) || btn.getAttribute('aria-label') || 'btn';
+          // 宽泛 action-card 强制要求安全确认文案
           if (isClickable(btn, fp, !isBroadActionCard)) {
             seenBtns.add(btn);
-            candidates.push({ card, btn, fp });
+            candidates.push({ card, btn, fp, btnSig });
           }
         });
       });
@@ -1344,36 +1493,38 @@
     scanCardList(specificCards, false);
     scanCardList(broadCards, true);
 
-    queryAllWithShallowShadow(document, 'mcp-consent-card button[data-test-id="mcp-consent-card-continue-button"], mcp-consent-card [role="button"][data-test-id="mcp-consent-card-continue-button"]', 2).forEach((btn, idx) => {
+    queryAllWithShallowShadow(document, 'mcp-consent-card button[data-test-id="mcp-consent-card-continue-button"], mcp-consent-card [role="button"][data-test-id="mcp-consent-card-continue-button"]', 4).forEach((btn, idx) => {
       if (seenBtns.has(btn)) return;
-      const card = btn.closest('mcp-consent-card');
+      const card = findClosestAcrossShadow(btn, 'mcp-consent-card');
       if (isBlockedByDangerGuard(card)) {
         dangerBlockedCards.push(card);
         return;
       }
       const fp = getCardFingerprint(card, btn, idx, 0);
+      const btnSig = btn.getAttribute('data-test-id') || extractCleanButtonText(btn) || 'mcp-continue';
       if (isClickable(btn, fp, true)) {
         seenBtns.add(btn);
-        candidates.push({ card, btn, fp });
+        candidates.push({ card, btn, fp, btnSig });
       }
     });
 
-    queryAllWithShallowShadow(document, 'actuation-consent-card button[data-test-id="lets-go-button"], actuation-consent-card [role="button"][data-test-id="lets-go-button"]', 2).forEach((btn, idx) => {
+    queryAllWithShallowShadow(document, 'actuation-consent-card button[data-test-id="lets-go-button"], actuation-consent-card [role="button"][data-test-id="lets-go-button"]', 4).forEach((btn, idx) => {
       if (seenBtns.has(btn)) return;
-      const card = btn.closest('actuation-consent-card');
+      const card = findClosestAcrossShadow(btn, 'actuation-consent-card');
       if (isBlockedByDangerGuard(card)) {
         dangerBlockedCards.push(card);
         return;
       }
       const fp = getCardFingerprint(card, btn, idx, 0);
+      const btnSig = btn.getAttribute('data-test-id') || extractCleanButtonText(btn) || 'lets-go';
       if (isClickable(btn, fp, true)) {
         seenBtns.add(btn);
-        candidates.push({ card, btn, fp });
+        candidates.push({ card, btn, fp, btnSig });
       }
     });
 
-    queryAllWithShallowShadow(document, 'agentic-confirmation-widget', 2).forEach((card, idx) => {
-      const btns = queryAllWithShallowShadow(card, 'button[data-test-id="action-button"], [role="button"][data-test-id="action-button"]', 2);
+    queryAllWithShallowShadow(document, 'agentic-confirmation-widget', 4).forEach((card, idx) => {
+      const btns = queryAllWithShallowShadow(card, 'button[data-test-id="action-button"], [role="button"][data-test-id="action-button"]', 4);
       if (btns.length === 0) return;
       if (isBlockedByDangerGuard(card)) {
         dangerBlockedCards.push(card);
@@ -1382,26 +1533,34 @@
       btns.forEach((btn, bIdx) => {
         if (!btn || seenBtns.has(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
         const fp = getCardFingerprint(card, btn, idx, bIdx);
+        const btnSig = btn.getAttribute('data-test-id') || extractCleanButtonText(btn) || 'action-button';
         if (isClickable(btn, fp, true)) {
           seenBtns.add(btn);
-          candidates.push({ card, btn, fp });
+          candidates.push({ card, btn, fp, btnSig });
         }
       });
     });
 
-    // v1.11: Swarm / Overlay 弹窗确认兜底（严格要求同时包含显式确认按钮与拒绝/取消按钮，且排除休息提示与菜单）
-    queryAllWithShallowShadow(document, 'mat-dialog-container, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane', 2).forEach((dlg, idx) => {
+    // v1.12: Swarm / Overlay 弹窗确认兜底（支持双按钮确认弹窗与强信号单按钮确认弹窗，不再因内部菜单/已处理嵌套卡误弃外层按钮）
+    queryAllWithShallowShadow(document, 'mat-dialog-container, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane', 4).forEach((dlg, idx) => {
       if (!dlg || isOwnUiNode(dlg)) return;
-      if (dlg.querySelector('digital-wellbeing-nudge, .digital-wellbeing-nudge-container, [jslog^="301728;"], [role="menu"], [role="listbox"]')) return;
-      if (queryAllWithShallowShadow(dlg, specificCardSelector, 2).length > 0) return;
-      const dlgText = (dlg.innerText || '').replace(/\s+/g, ' ').trim();
+      if (dlg.matches && dlg.matches('[role="menu"], [role="listbox"]')) return;
+      if (dlg.querySelector('digital-wellbeing-nudge, .digital-wellbeing-nudge-container, [jslog^="301728;"]')) return;
+      const dlgText = (dlg.innerText || dlg.textContent || '').replace(/\s+/g, ' ').trim();
       if (/(休息一下|Take a break)/i.test(dlgText)) return;
-      const rawBtns = queryAllWithShallowShadow(dlg, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 2).filter(
-        (b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && isElementVisible(b)
+      const rawBtns = queryAllWithShallowShadow(dlg, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 4).filter(
+        (b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && isElementVisible(b) && !(typeof b.closest === 'function' && b.closest('[role="menu"], [role="listbox"]'))
       );
-      if (rawBtns.length < 2) return;
-      const hasRejectSibling = rawBtns.some((b) => isExplicitRejectOrCancelButton(b) && REJECT_BTN_RE.test(extractCleanButtonText(b) + ' ' + (b.getAttribute('aria-label') || '')));
-      if (!hasRejectSibling) return;
+      if (rawBtns.length === 0) return;
+      const hasSecondarySibling = rawBtns.length >= 2 && rawBtns.some((b) => {
+        const label = extractCleanButtonText(b) + ' ' + (b.getAttribute('aria-label') || '');
+        return (isExplicitRejectOrCancelButton(b) && DIALOG_SECONDARY_BTN_RE.test(label)) || b.hasAttribute('mat-dialog-close');
+      });
+      const isSingleStrongConfirmDialog = rawBtns.length === 1 && DIALOG_CONFIRM_CONTEXT_RE.test(dlgText) && (
+        (rawBtns[0].getAttribute('jslog') || '').startsWith('329110;') ||
+        ALLOW_TEXTS.has(extractCleanButtonText(rawBtns[0]))
+      );
+      if (!hasSecondarySibling && !isSingleStrongConfirmDialog) return;
       if (isBlockedByDangerGuard(dlg)) {
         dangerBlockedCards.push(dlg);
         return;
@@ -1409,9 +1568,10 @@
       const confirmBtns = rawBtns.filter((b) => !seenBtns.has(b) && isSafeConfirmButtonText(b));
       confirmBtns.forEach((btn, bIdx) => {
         const fp = getCardFingerprint(dlg, btn, idx, bIdx);
+        const btnSig = btn.getAttribute('data-test-id') || extractCleanButtonText(btn) || btn.getAttribute('aria-label') || 'dlg-btn';
         if (isClickable(btn, fp, false)) {
           seenBtns.add(btn);
-          candidates.push({ card: dlg, btn, fp });
+          candidates.push({ card: dlg, btn, fp, btnSig });
         }
       });
     });
@@ -1844,15 +2004,19 @@
         last.getAttribute('aria-busy') === 'true' ||
         !!last.querySelector('.model-response-label-announcer[aria-busy="true"], .markdown-main-panel[aria-busy="true"], [aria-busy="true"]');
 
-      const confirmCards = last.querySelectorAll(
-        'remy-confirmation-card-v2, remy-confirmation-card, mcp-consent-card, actuation-consent-card, agentic-confirmation-widget'
-      );
+      const confirmCards = queryAllWithShallowShadow(last, CARD_ORDINAL_SELECTOR, 4);
       confirmCardCount = confirmCards.length;
 
-      // 后台 Tab 未水合的确认卡空占位符 (.attachment-container.action-card.pending 且内部尚无 button)
-      const unhydratedActionCards = Array.from(
-        last.querySelectorAll('.attachment-container.action-card.pending, .attachment-container.action-card')
-      ).filter((el) => !el.querySelector('button'));
+      // v1.12: 同步纳入 Swarm remy-subagents-status-row 运行/阻塞态检测
+      const subagentsStatus = parseSubagentsStatusRows(last);
+      const hasActiveSubagents = subagentsStatus.running > 0 || subagentsStatus.blocked > 0;
+
+      // 后台 Tab 未水合的确认卡空占位符 (.attachment-container.action-card / <action-card> 且内部尚无按钮)
+      const unhydratedActionCards = queryAllWithShallowShadow(
+        last,
+        '.attachment-container.action-card.pending, .attachment-container.action-card, action-card',
+        4
+      ).filter((el) => queryAllWithShallowShadow(el, 'button, [role="button"]', 3).length === 0);
       const confirmPromptParagraphs = Array.from(
         last.querySelectorAll('p.pending, span.pending, .markdown-main-panel p')
       ).filter((p) => /您确定要继续执行此操作吗|Are you sure you want to continue/i.test(p.innerText || ''));
@@ -1861,15 +2025,11 @@
         Array.from(last.querySelectorAll('p.pending, span.pending')).some((p) =>
           /您确定要继续执行此操作吗|Are you sure you want to continue/i.test(p.innerText || '')
         );
-      hasUnhydratedConfirmCard = unhydratedActionCards.length > 0 || hasConfirmPromptPendingP;
+      hasUnhydratedConfirmCard = unhydratedActionCards.length > 0 || hasConfirmPromptPendingP || subagentsStatus.blocked > 0;
 
       lastRespIsConfirmOnly = (confirmCardCount > 0 || hasUnhydratedConfirmCard) && pureAnswerText.length < 15 && !hasGoalFooter;
 
-      const pendingBtn = queryAllWithShallowShadow(
-        document,
-        'remy-confirmation-card-v2 button:not([disabled]), remy-confirmation-card button:not([disabled]), mcp-consent-card button:not([disabled]), actuation-consent-card button:not([disabled]), agentic-confirmation-widget button:not([disabled])',
-        2
-      ).find((b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !isExplicitRejectOrCancelButton(b) && isElementVisible(b)) || null;
+      const pendingBtn = findConfirmButtons()[0]?.btn || null;
       const activeSpinner =
         !hasGoalFooter && !hasCompleteResponseFooter
           ? last.querySelector('chat-loading-animation, mat-progress-bar, mat-spinner, mat-progress-spinner')
@@ -1877,6 +2037,7 @@
       hasPendingWidgetInsideLast = !!(
         pendingBtn ||
         hasUnhydratedConfirmCard ||
+        hasActiveSubagents ||
         thinkingIsActive ||
         hasAnimatedFooter ||
         lastAriaBusy ||
@@ -1889,7 +2050,8 @@
         !thinkingIsActive &&
         !lastAriaBusy &&
         !lastRespIsConfirmOnly &&
-        !hasUnhydratedConfirmCard;
+        !hasUnhydratedConfirmCard &&
+        !hasActiveSubagents;
     }
 
     const contentHash =
@@ -3792,7 +3954,7 @@
       renderTracePanel(traceSnap);
       return;
     } else {
-      badgeTextNode.textContent = modePrefix + issuePrefix + '待命 v1.11.0 · 已点 ' + state.clickedCount;
+      badgeTextNode.textContent = modePrefix + issuePrefix + '待命 v1.12.0 · 已点 ' + state.clickedCount;
       badgeRoot.style.backgroundColor = 'rgba(28, 29, 33, 0.84)';
     }
     renderTracePanel();
@@ -3991,6 +4153,10 @@
     if (newPath === currentPath) return;
     releaseLeaderIfOwned(currentPath);
     currentPath = newPath;
+    if (typeof resetConfirmQueueState === 'function') resetConfirmQueueState('route-change');
+    actionLedger.clear();
+    loadLedgerFromStorage(newPath);
+    recentClickTimestamps.length = 0;
     clearRefreshTimer();
     stopScrollLoop(false);
     idleSinceTs = 0;
@@ -4344,7 +4510,7 @@
   let observer = null;
 
   const state = {
-    version: '1.11.0',
+    version: '1.12.0',
     tabId,
     enabled: loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED),
     blockDanger: loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER),
@@ -4621,13 +4787,7 @@
       circuitBreakerReason = '';
       recentClickTimestamps.length = 0;
       unverifiedClickedFingerprints.clear();
-      confirmRetryCounts.clear();
-      for (const tid of confirmRetryTimers.values()) clearTimeout(tid);
-      confirmRetryTimers.clear();
-      confirmClickQueue.length = 0;
-      if (confirmQueuePaceTimer) { clearTimeout(confirmQueuePaceTimer); confirmQueuePaceTimer = null; }
-      if (confirmQueueFollowupTimer) { clearTimeout(confirmQueueFollowupTimer); confirmQueueFollowupTimer = null; }
-      confirmQueueDraining = false;
+      resetConfirmQueueState('circuit-breaker-reset');
       evaluateWatchState();
       return { circuitBreakerTripped, circuitBreakerReason };
     },
@@ -4653,18 +4813,11 @@
         clearTimeout(scanTimer);
         scanTimer = null;
       }
-      if (confirmQueuePaceTimer) {
-        clearTimeout(confirmQueuePaceTimer);
-        confirmQueuePaceTimer = null;
+      if (animRescanTimer) {
+        clearTimeout(animRescanTimer);
+        animRescanTimer = null;
       }
-      if (confirmQueueFollowupTimer) {
-        clearTimeout(confirmQueueFollowupTimer);
-        confirmQueueFollowupTimer = null;
-      }
-      for (const tid of confirmRetryTimers.values()) clearTimeout(tid);
-      confirmRetryTimers.clear();
-      confirmClickQueue.length = 0;
-      confirmQueueDraining = false;
+      resetConfirmQueueState('teardown');
       if (trailingBgEvalTimer) {
         clearTimeout(trailingBgEvalTimer);
         trailingBgEvalTimer = null;
@@ -4817,27 +4970,93 @@
   let scanTimer = null;
   let lastStreamMutationTs = 0;
 
-  function isConfirmButtonVerifiedDone(card, btn) {
+  function resetConfirmQueueState(_reason = '') {
+    routeGeneration += 1;
+    if (confirmQueuePaceTimer) {
+      clearTimeout(confirmQueuePaceTimer);
+      confirmQueuePaceTimer = null;
+    }
+    if (confirmQueueFollowupTimer) {
+      clearTimeout(confirmQueueFollowupTimer);
+      confirmQueueFollowupTimer = null;
+    }
+    for (const tid of confirmVerifyTimers) clearTimeout(tid);
+    confirmVerifyTimers.clear();
+    for (const tid of confirmRetryTimers.values()) clearTimeout(tid);
+    confirmRetryTimers.clear();
+    confirmRetryCounts.clear();
+    inflightClickTimestamps.clear();
+    while (confirmClickQueue.length > 0) {
+      const item = confirmClickQueue.pop();
+      if (item && item.btn) queuedConfirmButtons.delete(item.btn);
+    }
+    activeDrainItem = null;
+    activeDrainStartedAt = 0;
+    confirmQueueDraining = false;
+  }
+
+  function isConfirmButtonVerifiedDone(card, btn, btnSig = '') {
     if (!btn) return true;
-    const btnDisabled = !btn.isConnected || !!btn.disabled || btn.getAttribute('aria-disabled') === 'true';
-    const cardBusy = !!(card && card.isConnected && (card.getAttribute('aria-busy') === 'true' || card.querySelector('mat-progress-spinner, .thinking-dots-animation')));
-    const cardDetachedAndRunning = (!card || !card.isConnected) && (!!findActiveStopButton() || detectRunningSignals().length > 0);
-    return (btn.isConnected && btnDisabled) || cardBusy || cardDetachedAndRunning || !btn.isConnected;
+    const btnConnected = !!btn.isConnected;
+    if (btnConnected) {
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return true;
+      // v1.12: 仅当按钮自身或紧邻专用确认卡处于 busy 状态时视为已受理，避免共享 Swarm 批卡中其他子任务的 spinner 误判
+      const ownScope = findClosestAcrossShadow(btn, 'confirmation-split-button, .primary-button, remy-confirmation-card-v2, remy-confirmation-card') || btn;
+      const ownBusy =
+        btn.getAttribute('aria-busy') === 'true' ||
+        (card && card.isConnected && card.getAttribute('aria-busy') === 'true') ||
+        (ownScope !== card && queryAllWithShallowShadow(ownScope, 'mat-progress-spinner, .thinking-dots-animation', 2).length > 0);
+      return !!ownBusy;
+    }
+    // 按钮已卸载：若卡片仍挂载且卡内已无同签名可点确认按钮，视为已确认
+    if (card && card.isConnected) {
+      const remaining = collectConfirmButtonsInCard(card, false).filter((b) => {
+        if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+        if (!btnSig) return true;
+        const sig = b.getAttribute('data-test-id') || extractCleanButtonText(b) || b.getAttribute('aria-label') || 'btn';
+        return sig === btnSig;
+      });
+      return remaining.length === 0;
+    }
+    // 卡片与按钮同时卸载：仅在会话仍处于运行态时确认，避免虚拟滚动回收误锁 10 分钟
+    return !!(findActiveStopButton() || detectRunningSignals().length > 0);
   }
 
   function scheduleSwarmFollowupScan(delayMs = 600) {
     if (instanceDisposed) return;
+    const gen = routeGeneration;
     if (confirmQueueFollowupTimer) clearTimeout(confirmQueueFollowupTimer);
     confirmQueueFollowupTimer = setTimeout(() => {
       confirmQueueFollowupTimer = null;
-      if (!instanceDisposed && state.enabled) scheduleScan(3);
+      if (!instanceDisposed && gen === routeGeneration && state.enabled) scheduleScan(3);
     }, delayMs);
   }
 
   function drainConfirmQueue() {
-    if (instanceDisposed || confirmQueueDraining) return;
+    if (instanceDisposed) return;
+    // v1.12: 后台 Tab setTimeout 节流逃逸——若当前活跃项已确认或已超过节拍窗口，允许 MutationObserver 直接推进队列
+    if (confirmQueueDraining) {
+      if (
+        activeDrainItem &&
+        (isConfirmButtonVerifiedDone(activeDrainItem.card, activeDrainItem.btn, activeDrainItem.btnSig) ||
+          Date.now() - activeDrainStartedAt >= SWARM_CLICK_PACE_MS)
+      ) {
+        if (confirmQueuePaceTimer) {
+          clearTimeout(confirmQueuePaceTimer);
+          confirmQueuePaceTimer = null;
+        }
+        confirmQueueDraining = false;
+        activeDrainItem = null;
+        activeDrainStartedAt = 0;
+      } else {
+        return;
+      }
+    }
     if (!state.enabled || circuitBreakerTripped) {
-      confirmClickQueue.length = 0;
+      while (confirmClickQueue.length > 0) {
+        const it = confirmClickQueue.pop();
+        if (it && it.btn) queuedConfirmButtons.delete(it.btn);
+      }
       return;
     }
 
@@ -4861,7 +5080,7 @@
       return;
     }
 
-    const { card, btn, fp } = nextItem;
+    const { card, btn, fp, btnSig } = nextItem;
     const nowTs = Date.now();
     while (recentClickTimestamps.length > 0 && nowTs - recentClickTimestamps[0] > CLICK_STORM_WINDOW_MS) {
       recentClickTimestamps.shift();
@@ -4871,34 +5090,19 @@
       circuitBreakerReason = recentClickTimestamps.length >= CLICK_STORM_MAX_COUNT
         ? `30s内连续触发${recentClickTimestamps.length}次点击`
         : `单次任务累计点击达上限${MAX_CLICKS_PER_RUN}次`;
-      console.warn('[Gemini Auto-Confirm v1.11] Circuit breaker tripped:', circuitBreakerReason);
-      confirmClickQueue.length = 0;
+      console.warn('[Gemini Auto-Confirm v1.12] Circuit breaker tripped:', circuitBreakerReason);
+      while (confirmClickQueue.length > 0) {
+        const it = confirmClickQueue.pop();
+        if (it && it.btn) queuedConfirmButtons.delete(it.btn);
+      }
       return;
     }
 
+    const gen = routeGeneration;
+    const origPath = currentPath;
     confirmQueueDraining = true;
-    const attempt = (confirmRetryCounts.get(fp) || 0) + 1;
-    confirmRetryCounts.set(fp, attempt);
-
-    // 仅写入短窗 pending 态；不提前加入 handledNodes，避免点击被 Angular 同帧吞掉后永久卡死
-    setLedgerEntry(fp, 'pending', SWARM_VERIFY_DEADLINE_MS + 2000, 'confirm_card');
-    inflightClickTimestamps.set(fp, nowTs);
-    lastClickTs = nowTs;
-    watchState.hadSubstantiveRun = true;
-    watchState.active = true;
-    watchState.statusLabel = 'RUNNING';
-    idleSinceTs = 0;
-    unhydratedConfirmSinceTs = 0;
-    saveWatchSession(currentPath, watchState);
-
-    const useFallbackPointer = attempt >= 2;
-    console.log(
-      '[Gemini Auto-Confirm v1.11] dispatching paced click (attempt ' + attempt + '/' + MAX_CONFIRM_RETRIES + ', queueLeft=' + confirmClickQueue.length + '):',
-      (extractCleanButtonText(btn) || '').trim(),
-      'fp=',
-      fp
-    );
-    dispatchRobustClick(btn, { fallbackPointer: useFallbackPointer, scroll: true });
+    activeDrainItem = nextItem;
+    activeDrainStartedAt = nowTs;
 
     let advancedToNext = false;
     const advanceQueue = () => {
@@ -4908,22 +5112,72 @@
         clearTimeout(confirmQueuePaceTimer);
         confirmQueuePaceTimer = null;
       }
-      confirmQueueDraining = false;
-      if (!instanceDisposed && confirmClickQueue.length > 0) {
+      if (instanceDisposed || gen !== routeGeneration) return;
+      if (activeDrainItem === nextItem) {
+        activeDrainItem = null;
+        activeDrainStartedAt = 0;
+        confirmQueueDraining = false;
+      }
+      if (confirmClickQueue.length > 0) {
         queueMicrotask(() => drainConfirmQueue());
-      } else if (!instanceDisposed) {
+      } else {
         scheduleSwarmFollowupScan(500);
       }
     };
+
+    const attempt = (confirmRetryCounts.get(fp) || 0) + 1;
+    confirmRetryCounts.set(fp, attempt);
+
+    // 仅写入短窗 pending 态；不提前加入 handledNodes，避免点击被 Angular 同帧吞掉后永久卡死
+    setLedgerEntry(fp, 'pending', SWARM_VERIFY_DEADLINE_MS + 2000, 'confirm_card');
+    inflightClickTimestamps.set(fp, nowTs);
+    recentClickTimestamps.push(nowTs);
+    lastClickTs = nowTs;
+    watchState.hadSubstantiveRun = true;
+    watchState.active = true;
+    watchState.statusLabel = 'RUNNING';
+    idleSinceTs = 0;
+    unhydratedConfirmSinceTs = 0;
+    saveWatchSession(origPath, watchState);
+
+    const useFallbackPointer = attempt >= 2;
+    console.log(
+      '[Gemini Auto-Confirm v1.12] dispatching paced click (attempt ' + attempt + '/' + MAX_CONFIRM_RETRIES + ', queueLeft=' + confirmClickQueue.length + '):',
+      (extractCleanButtonText(btn) || '').trim(),
+      'fp=',
+      fp
+    );
+
+    let dispatched = false;
+    try {
+      dispatched = dispatchRobustClick(btn, { fallbackPointer: useFallbackPointer, scroll: true });
+    } catch (err) {
+      console.warn('[Gemini Auto-Confirm v1.12] dispatchRobustClick threw:', err);
+      dispatched = false;
+    }
+    if (!dispatched) {
+      inflightClickTimestamps.delete(fp);
+      actionLedger.delete(fp);
+      persistLedgerToStorage(origPath);
+      advanceQueue();
+      return;
+    }
 
     // 最多等待 SWARM_CLICK_PACE_MS 即推进下一张 Swarm 卡片（前一张提前置灰则更早推进）
     confirmQueuePaceTimer = setTimeout(advanceQueue, SWARM_CLICK_PACE_MS);
 
     const verifyDeadline = nowTs + SWARM_VERIFY_DEADLINE_MS;
+    let pollCount = 0;
+    let verifyTid = null;
     const pollConfirmVerify = () => {
-      if (instanceDisposed) return;
+      if (verifyTid) {
+        confirmVerifyTimers.delete(verifyTid);
+        verifyTid = null;
+      }
+      if (instanceDisposed || gen !== routeGeneration || currentPath !== origPath) return;
+      pollCount += 1;
       try {
-        const confirmed = isConfirmButtonVerifiedDone(card, btn);
+        const confirmed = isConfirmButtonVerifiedDone(card, btn, btnSig);
         if (confirmed) {
           unverifiedClickedFingerprints.delete(fp);
           confirmRetryCounts.delete(fp);
@@ -4935,7 +5189,6 @@
           inflightClickTimestamps.delete(fp);
           handledNodes.add(btn);
           setLedgerEntry(fp, 'confirmed', CLICK_LOCK_TTL_MS, 'confirm_card');
-          recentClickTimestamps.push(Date.now());
           recordTraceEvent('confirm-click', '⚡ 自动确认成功', (extractCleanButtonText(btn) || '确认').slice(0, 24));
           state.clickedCount += 1;
           state.lastClickedAt = new Date().toISOString();
@@ -4944,27 +5197,32 @@
           watchState.step = 0;
           watchState.unchangedRefreshStreak = 0;
           clearRefreshTimer();
-          saveWatchSession(currentPath, watchState);
+          saveWatchSession(origPath, watchState);
           renderBadgeText();
           advanceQueue();
           return;
         }
-        if (Date.now() < verifyDeadline) {
-          setTimeout(pollConfirmVerify, SWARM_VERIFY_POLL_MS);
+        // 后台节流时至少执行 2 次有效轮询再超时降级，避免单次长节流直接误判失败
+        if (Date.now() < verifyDeadline || pollCount < 2) {
+          verifyTid = setTimeout(pollConfirmVerify, SWARM_VERIFY_POLL_MS);
+          confirmVerifyTimers.add(verifyTid);
           return;
         }
-        // 观测超时：如果按钮依然连接且处于可点状态，说明点击被并发重渲染吞掉，允许受控重试而非直接 10 分钟锁死
+        // 观测超时：如果按钮依然连接且处于可点状态，保持 pending 退避期后再重试，避免并发扫描提前重入双点
         inflightClickTimestamps.delete(fp);
         const stillActionable = btn.isConnected && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
         if (stillActionable && attempt < MAX_CONFIRM_RETRIES) {
-          actionLedger.delete(fp);
-          persistLedgerToStorage(location.pathname);
           const retryDelayMs = attempt === 1 ? 1200 : 2500;
+          setLedgerEntry(fp, 'pending', retryDelayMs, 'confirm_card');
           recordTraceEvent('confirm-click', '🔁 点击未生效，准备重试 (' + attempt + '/' + MAX_CONFIRM_RETRIES + ')', (extractCleanButtonText(btn) || '确认').slice(0, 24));
           renderBadgeText();
           const rt = setTimeout(() => {
             confirmRetryTimers.delete(fp);
-            if (!instanceDisposed && state.enabled) scheduleScan(3);
+            if (!instanceDisposed && gen === routeGeneration && currentPath === origPath && state.enabled) {
+              actionLedger.delete(fp);
+              persistLedgerToStorage(origPath);
+              scheduleScan(3);
+            }
           }, retryDelayMs);
           confirmRetryTimers.set(fp, rt);
           advanceQueue();
@@ -4980,7 +5238,8 @@
         advanceQueue();
       }
     };
-    setTimeout(pollConfirmVerify, SWARM_VERIFY_POLL_MS);
+    verifyTid = setTimeout(pollConfirmVerify, SWARM_VERIFY_POLL_MS);
+    confirmVerifyTimers.add(verifyTid);
   }
 
   function runConfirmDispatchPass() {
@@ -4988,8 +5247,17 @@
     watchState.isLeaderTab = acquireOrCheckLeader(currentPath);
     if (!state.enabled || !watchState.isLeaderTab || circuitBreakerTripped) return;
 
-    const candidates = findConfirmButtons();
-    if (candidates.length === 0) return;
+    let candidates = findConfirmButtons();
+    if (candidates.length === 0) {
+      // v1.12: 若当前无可见确认卡但存在阻塞态 Swarm 子智能体行，自动展开以露出确认卡
+      if (tryExpandBlockedSubagentRows() > 0) {
+        scheduleSwarmFollowupScan(350);
+      }
+      if (confirmClickQueue.length > 0) {
+        drainConfirmQueue();
+      }
+      return;
+    }
 
     let enqueued = 0;
     for (const item of candidates) {
@@ -4999,7 +5267,7 @@
       confirmClickQueue.push(item);
       enqueued += 1;
     }
-    if (enqueued > 0 || (confirmClickQueue.length > 0 && !confirmQueueDraining)) {
+    if (enqueued > 0 || confirmClickQueue.length > 0) {
       drainConfirmQueue();
     }
   }
@@ -5031,11 +5299,20 @@
         }
       }
       this.queued = true;
-      scanTimer = setTimeout(() => {
-        scanTimer = null;
-        this.queued = false;
-        this.flush();
-      }, remaining);
+      // v1.12: 后台 Tab 下 Chrome 会将 setTimeout(..., 0) 强节流至 60s；remaining===0 且高优时直走 queueMicrotask 免疫后台定时器冻结
+      if (remaining === 0 && (document.hidden || this.dirtyLevel >= 3)) {
+        queueMicrotask(() => {
+          if (instanceDisposed || !this.queued) return;
+          this.queued = false;
+          this.flush();
+        });
+      } else {
+        scanTimer = setTimeout(() => {
+          scanTimer = null;
+          this.queued = false;
+          this.flush();
+        }, remaining);
+      }
     },
 
     flush() {
@@ -5158,7 +5435,7 @@
   const URGENT_NODE_SELECTOR = [
     'remy-confirmation-card-v2', 'remy-confirmation-card', 'tool-confirmation-card',
     'confirmation-card', 'mcp-consent-card', 'actuation-consent-card',
-    'agentic-confirmation-widget', '.attachment-container.action-card',
+    'agentic-confirmation-widget', '.attachment-container.action-card', 'action-card',
     'remy-subagents-status-row', '.cdk-overlay-pane',
     'digital-wellbeing-nudge', 'mat-dialog-container',
     'button.stop', 'button[aria-label*="停止"]', 'button[aria-label*="Stop"]'
@@ -5248,7 +5525,9 @@
 
   confirmPollIntervalId = setInterval(() => {
     if (!instanceDisposed && state.enabled) {
-      scheduleScan();
+      if (confirmClickQueue.length > 0 || confirmQueueDraining || findConfirmButtons().length > 0 || parseSubagentsStatusRows(document).blocked > 0) {
+        scheduleScan(3);
+      }
     }
   }, FAST_CONFIRM_POLL_MS);
 
