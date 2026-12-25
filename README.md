@@ -1,13 +1,13 @@
 # Gemini Web Auto-Confirm (`gemini_auto_confirm.user.js`)
 
-Full-Auto Gemini Web (`https://gemini.google.com/*`) Task & Chat Mode assistant (**v1.17.0**) for Violentmonkey, Tampermonkey, Safarier, and MV3 `world: "MAIN"` browser extensions.
+Full-Auto Gemini Web (`https://gemini.google.com/*`) Task & Chat Mode assistant (**v1.17.1**) for Violentmonkey, Tampermonkey, Safarier, and MV3 `world: "MAIN"` browser extensions.
 
 ## One-Click Install / Auto-Update
 
 - **GitHub Latest Release (Recommended)**: [`gemini_auto_confirm.user.js`](https://github.com/acam-infra/gemini-auto-confirm/releases/latest/download/gemini_auto_confirm.user.js)
-- **jsDelivr Fastly CDN Mirror**: `https://fastly.jsdelivr.net/gh/acam-infra/gemini-auto-confirm@v1.17.0/gemini_auto_confirm.user.js`
+- **jsDelivr Fastly CDN Mirror**: `https://fastly.jsdelivr.net/gh/acam-infra/gemini-auto-confirm@v1.17.1/gemini_auto_confirm.user.js`
 
-## What's New in v1.17.0 (Background `.pending` Card Penetration & Multi-Agent Swarm Progression Fix)
+## What's New in v1.17.1 (Background `.pending` Card Penetration & Multi-Agent Swarm Progression Fix)
 
 - **Background `rAF`-Frozen `.pending` Confirmation Card Penetration**:
   - In hidden Chromium tabs (`document.hidden === true`), `requestAnimationFrame` freezes at 0 FPS, leaving Gemini's streaming reveal wrappers (`div.attachment-container.action-card.pending` / `response-element.no-md.pending`) stuck at `display: none` even after `<remy-confirmation-card-v2>` and its enabled `允许` button are fully hydrated in the DOM.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Confirm (Tasks / MCP)
 // @namespace    https://gemini.google.com/
-// @version      1.17.0
+// @version      1.17.1
 // @description  Full-Auto Gemini Web Task/Chat assistant (v1.17): Background rAF-frozen .pending card penetration, multi-agent Swarm concurrent verification (activeVerifyPolls + drainSeq isolation + zero-clobber pace timer), atomic action-group button selection, safe subagent expand & Swarm DELAY latch guard, plus v1.16/v1.15/v1.14/v1.13 features
 // @match        https://gemini.google.com/*
 // @grant        none
@@ -2603,6 +2603,7 @@
     });
 
     lastDangerBlockedCount = dangerBlockedCards.length;
+    if (typeof syncDomTelemetryDataset === 'function') syncDomTelemetryDataset();
     return candidates;
   }
 
@@ -5317,7 +5318,22 @@
     }
   }
 
+  function syncDomTelemetryDataset() {
+    try {
+      const root = document.documentElement;
+      if (!root || !root.dataset || typeof state === 'undefined' || !state) return;
+      root.dataset.gacVersion = String(state.version || '');
+      root.dataset.gacClicks = String(state.clickedCount || 0);
+      root.dataset.gacRunClicks = String((typeof watchState !== 'undefined' && watchState?.totalClickedInRun) || 0);
+      root.dataset.gacDangerBlocked = String(lastDangerBlockedCount || 0);
+      root.dataset.gacEnabled = state.enabled ? '1' : '0';
+      root.dataset.gacBlockDanger = state.blockDanger ? '1' : '0';
+      root.dataset.gacLastClickAt = state.lastClickedAt || '';
+    } catch {}
+  }
+
   function renderBadgeText() {
+    syncDomTelemetryDataset();
     accumulateTraceDurations(getEffectiveTabStatusKey());
     syncTabIndicator();
     ensureStatusBadge();
@@ -6316,7 +6332,7 @@
   const initialDefaultsCfg = loadDefaultsCfg();
 
   const state = {
-    version: '1.17.0',
+    version: '1.17.1',
     tabId,
     enabled: loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED),
     blockDanger: loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER),
@@ -6681,6 +6697,7 @@
       document.removeEventListener('click', onDocumentUserClickCapture, true);
       window.removeEventListener('wheel', onGlobalWheelForAutoFollow, true);
       window.removeEventListener('storage', onWindowStorage);
+      window.removeEventListener('gemini-auto-confirm:sync-config', onSyncConfigEvent);
       window.removeEventListener('beforeunload', onWindowBeforeUnload);
       window.removeEventListener('popstate', onWindowPopState);
       window.removeEventListener('online', onWindowOnline);
@@ -6770,6 +6787,7 @@
   let trailingBgEvalTimer = null;
 
   window.__geminiAutoConfirm = state;
+  syncDomTelemetryDataset();
 
   function onWindowStorage(e) {
     if (instanceDisposed || !e || !e.key) return;
@@ -6818,6 +6836,20 @@
     renderBadgeText();
   }
   window.addEventListener('storage', onWindowStorage);
+
+  function onSyncConfigEvent() {
+    if (instanceDisposed) return;
+    let tabOv = null;
+    try { tabOv = sessionStorage.getItem('gemini_auto_confirm_tab_enabled'); } catch {}
+    state.enabled = tabOv === '1' ? true : (tabOv === '0' ? false : loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED));
+    state.blockDanger = loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER);
+    state.badgeVisible = loadBool(STORAGE_KEY_BADGE_VISIBLE, DEFAULT_BADGE_VISIBLE);
+    state.autoRefresh = loadBool(STORAGE_KEY_AUTO_REFRESH, DEFAULT_AUTO_REFRESH);
+    if (!state.autoRefresh) clearRefreshTimer();
+    syncDomTelemetryDataset();
+    renderBadgeText();
+  }
+  window.addEventListener('gemini-auto-confirm:sync-config', onSyncConfigEvent);
 
   if (bc) {
     bc.addEventListener('message', (ev) => {
