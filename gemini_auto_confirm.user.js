@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Confirm (Tasks / MCP)
 // @namespace    https://gemini.google.com/
-// @version      1.14.0
-// @description  Full-Auto Gemini Web Task/Chat assistant (v1.14): Stale sidebar/aria-busy penetration, terminal error/delay detection, quiet-wait vs stall grading, 60s oscillation completion latch, plus configurable default Mode, Model & Thinking Effort
+// @version      1.15.0
+// @description  Full-Auto Gemini Web Task/Chat assistant (v1.15): Zero-focus & background-tab unthrottled auto-confirm (MessageChannel + BroadcastChannel bg-pulse + active-task WebRTC anti-freeze keepalive + hydration nudge), plus v1.14 status accuracy & v1.13 configurable defaults
 // @match        https://gemini.google.com/*
 // @grant        none
 // @run-at       document-idle
@@ -180,16 +180,20 @@
   const QUIET_WAIT_THRESHOLD_MS = 45000;          // v1.14: 无 stop 按钮且内容静默 >=45s 切换为「🟡 静默等待」，区分真实流式输出
   const POST_CLICK_COOLDOWN_MS = 30000;           // 点击确认按钮后至少 30s 内禁止刷新
   const POST_CLICK_DONE_GUARD_MS = 45000;         // 点击确认按钮后 45s 内严禁判定 COMPLETED（防后台命令执行间隙误报）
-  const UNHYDRATED_CONFIRM_FAST_RELOAD_MS = 35000;// 后台未水合确认卡占位符持续 35s 仍未渲染按钮即触发水合刷新
-  const UNHYDRATED_RELOAD_COOLDOWN_MS = 60000;    // 后台 NEEDS_INPUT 确认卡快刷水合冷却 60s（避免确认卡死等 2 分钟）
+  const UNHYDRATED_CONFIRM_FAST_RELOAD_MS = 12000;// v1.15: 后台未水合确认卡占位符持续 12s（前台 22s）仍未渲染按钮即触发水合快刷
+  const UNHYDRATED_CONFIRM_VISIBLE_RELOAD_MS = 22000;
+  const UNHYDRATED_RELOAD_COOLDOWN_MS = 25000;    // v1.15: 后台 NEEDS_INPUT 确认卡快刷水合冷却缩短至 25s
+  const UNHYDRATED_BOOT_FLOOR_MS = 15000;         // v1.15: 页面初始加载 15s 后即可响应未水合确认卡快刷
   const CLICK_LOCK_TTL_MS = 600000;               // v1.10: Action Ledger 已确认态会话锁 TTL 10 分钟，免疫虚拟滚动重建
   const UNKNOWN_LOCK_TTL_MS = 45000;              // v1.11: 重试耗尽后的未知态降级锁 45s（可自愈，避免 Swarm 卡死 10 分钟）
-  const INFLIGHT_CLICK_DEBOUNCE_MS = 4500;        // v1.10: 单次点击派发后的多信号观测窗口 4.5s
-  const SWARM_CLICK_PACE_MS = 450;                // v1.11: Swarm 多卡顺序派发节拍（前一张置灰/卸载则立即推进下一张，防 Angular 同帧吞点击）
-  const SWARM_VERIFY_POLL_MS = 200;               // v1.11: 单卡确认态轮询间隔 200ms
-  const SWARM_VERIFY_DEADLINE_MS = 4000;          // v1.11: 单卡确认观测窗口 4s
+  const INFLIGHT_CLICK_DEBOUNCE_MS = 2600;        // v1.15: 缩短单次点击派发去抖至 2.6s，加快非聚焦/后台二次重试收敛
+  const SWARM_CLICK_PACE_MS = 420;                // v1.15: Swarm 多卡顺序派发节拍（前一张置灰/卸载则由 MutationObserver+MessageChannel 0ms 推进下一张）
+  const SWARM_VERIFY_POLL_MS = 180;               // v1.15: 单卡确认态轮询间隔 180ms
+  const SWARM_VERIFY_DEADLINE_MS = 2200;          // v1.15: 单卡确认观测窗口 2.2s（超时立即切入含 Pointer+Mouse 序列的二次重试）
   const MAX_CONFIRM_RETRIES = 3;                  // v1.11: 按钮仍保持可点时的最大受控重试次数（第 2 次起启用 pointer 回退）
-  const LEADER_LEASE_MS = 90000;          // v1.10: 同会话多 Tab 主节点租约 90s（覆盖 Chrome 60s 后台强节流）
+  const LEADER_LEASE_MS = 90000;                  // v1.10: 同会话多 Tab 主节点最大租约 90s
+  const LEADER_STALE_PREEMPT_MS = 15000;          // v1.15: 任意活跃/后台 Tab 在原主节点超过 15s 未续租时即可抢占，防止失活主 Tab 卡死后台确认
+  const BG_PULSE_INTERVAL_MS = 1500;              // v1.15: 可见 Tab 跨标签页 BroadcastChannel 免节流脉冲周期 1.5s
   const LEDGER_STORAGE_PREFIX = 'gemini_auto_confirm_ledger_v110:';
   const LEDGER_MAX_ENTRIES = 200;
   const LOCK_CONTINUE_PREFIX = 'gemini_auto_confirm_continue_lock_v110:';
@@ -300,11 +304,36 @@
     return false;
   }
 
-  function isUserActivelyTypingOrInteracting(windowMs = USER_ACTIVE_MENU_SUPPRESS_MS) {
-    if (Date.now() - lastUserInteractionTs < windowMs) return true;
-    const activeEl = document.activeElement;
-    if (activeEl && !isOwnUiEventTarget(activeEl) && (activeEl.isContentEditable || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT' || activeEl.closest('rich-textarea, .text-input-field'))) {
+  function isTabActivelyFocused() {
+    if (document.hidden) return false;
+    try {
+      return typeof document.hasFocus === 'function' ? !!document.hasFocus() : true;
+    } catch {
       return true;
+    }
+  }
+
+  function isUserActivelyTypingOrInteracting(windowMs = USER_ACTIVE_MENU_SUPPRESS_MS) {
+    const now = Date.now();
+    // v1.15: 后台隐藏标签页下用户绝不可能在当前 Tab 正在键入；彻底消除切换标签页前残留的 DIV.ql-editor activeElement 永久阻塞后台水合/展开/自愈
+    if (document.hidden) return false;
+    if (now - lastUserInteractionTs < windowMs) return true;
+    // 非聚焦可见窗口（如切到其他应用或双屏旁路挂机）：忽略残留 activeElement 与静态选区，仅凭最近真实硬件交互窗口避让
+    if (!isTabActivelyFocused()) return false;
+    if (typeof stepRecoveryBusy !== 'undefined' && stepRecoveryBusy) return false;
+
+    const activeEl = document.activeElement;
+    if (activeEl && !isOwnUiEventTarget(activeEl)) {
+      const inChatEditor = !!(
+        typeof activeEl.closest === 'function' &&
+        activeEl.closest('rich-textarea, .text-input-field')
+      );
+      if (inChatEditor) {
+        // Gemini 页面默认自动聚焦空 .ql-editor.ql-blank；仅当存在未发送草稿或窗口期内真实敲过编辑器按键才视为正在输入
+        if (now - lastEditorKeyTs < windowMs || hasUnsentUserDraft()) return true;
+      } else if (activeEl.isContentEditable || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT') {
+        return true;
+      }
     }
     try {
       const sel = window.getSelection();
@@ -313,12 +342,50 @@
     return false;
   }
 
-  const inflightClickTimestamps = new Map(); // fp -> lastAttemptTs (2.4s debounce before retry)
+  const inflightClickTimestamps = new Map(); // fp -> lastAttemptTs
 
   function isForegroundReadingOrActive() {
-    // 仅以真实硬件输入事件（45s 内按键/鼠标点击/滚轮）或输入框聚焦/文本选中为准；
-    // 不再用静态 document.hasFocus() 一刀切，避免无人值守前台窗口永远不刷新
+    // v1.15: 后台隐藏 Tab 绝不判定为前台阅读（防止残留 ql-editor 焦点阻塞后台未水合确认卡快刷）；
+    // 可见窗口仅在最近 45s 有真实硬件交互或聚焦态正在草稿输入/选中文本时抑制自动刷新
+    if (document.hidden) return false;
     return isUserActivelyTypingOrInteracting(USER_ACTIVE_RELOAD_SUPPRESS_MS);
+  }
+
+  // v1.15: MessageChannel 零延迟宏任务通道（完全绕过 Chromium 后台标签页 setTimeout 1s~60s 定时器对齐节流）
+  const urgentTaskQueue = [];
+  let urgentChannel = null;
+  let urgentPortFlushScheduled = false;
+  function flushUrgentTasks() {
+    urgentPortFlushScheduled = false;
+    let guard = 0;
+    while (urgentTaskQueue.length > 0 && guard < 64) {
+      guard += 1;
+      const fn = urgentTaskQueue.shift();
+      try {
+        if (typeof fn === 'function') fn();
+      } catch {}
+    }
+  }
+  try {
+    if (typeof MessageChannel === 'function') {
+      urgentChannel = new MessageChannel();
+      urgentChannel.port1.onmessage = flushUrgentTasks;
+    }
+  } catch {
+    urgentChannel = null;
+  }
+  function scheduleImmediateTask(fn) {
+    if (typeof fn !== 'function') return;
+    urgentTaskQueue.push(fn);
+    if (urgentPortFlushScheduled) return;
+    urgentPortFlushScheduled = true;
+    if (urgentChannel) {
+      try {
+        urgentChannel.port2.postMessage(1);
+        return;
+      } catch {}
+    }
+    queueMicrotask(flushUrgentTasks);
   }
 
   // 将 tabId 持久化在单 Tab 独立的 sessionStorage 中，保证同 Tab 刷新或热重载后仍保持同一 Leader 身份
@@ -631,7 +698,7 @@
     }, 260);
   }
 
-  function isElementVisible(el) {
+  function isElementVisible(el, { allowZeroRectWhenUnfocused = false } = {}) {
     if (!el || !el.isConnected) return false;
     if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"], .ng-hide')) return false;
 
@@ -667,7 +734,9 @@
       depth += 1;
     }
 
-    if (!document.hidden) {
+    // v1.15: 在后台隐藏 Tab、非聚焦被遮挡窗口（Windows Native Win Occlusion）或虚拟滚动视口外（content-visibility:auto）下，
+    // 确认按钮虽已挂载且 display!=none，但 getBoundingClientRect() 可能返回 0x0；此时放行确认按钮并在点击前自动 scrollIntoView
+    if (!document.hidden && !(allowZeroRectWhenUnfocused && !isTabActivelyFocused())) {
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return false;
     }
@@ -688,17 +757,22 @@
     if (!isConversationPage(pathname)) return true;
     const key = LOCK_LEADER_PREFIX + pathname;
     const now = Date.now();
+    const tabFocused = isTabActivelyFocused();
     try {
       const raw = localStorage.getItem(key);
       if (raw) {
         const parsed = JSON.parse(raw);
         const age = now - (Number(parsed?.ts) || 0);
         if (parsed && parsed.tabId && parsed.tabId !== tabId && age < LEADER_LEASE_MS) {
-          const canPreempt = !document.hidden && parsed.hidden === true && age > 8000;
-          if (!canPreempt) return false;
+          const canPreemptVisibleOverHidden = !document.hidden && parsed.hidden === true && age > 8000;
+          const canPreemptFocusedOverUnfocused = tabFocused && parsed.focused === false && age > 8000;
+          const canPreemptStaleLeader = age > LEADER_STALE_PREEMPT_MS;
+          if (!canPreemptVisibleOverHidden && !canPreemptFocusedOverUnfocused && !canPreemptStaleLeader) {
+            return false;
+          }
         }
       }
-      localStorage.setItem(key, JSON.stringify({ tabId, ts: now, hidden: !!document.hidden }));
+      localStorage.setItem(key, JSON.stringify({ tabId, ts: now, hidden: !!document.hidden, focused: tabFocused }));
       return true;
     } catch {
       return true;
@@ -803,7 +877,17 @@
     return location.pathname + '|' + cardInstanceKey + '|' + btnInstanceKey + '|' + tag + '|' + hashString(btnSig) + '|' + contentSig;
   }
 
-  // v1.10: Action Ledger 状态机（pending / confirmed / unknown，单 Key 会话存储 + 自动 GC + 跨 Tab 同步）
+  function extractCrossTabConfirmKey(fp) {
+    if (!fp || typeof fp !== 'string') return '';
+    const parts = fp.split('|');
+    // pathname | cardInstanceKey | btnInstanceKey | tag | btnSigHash | contentSig -> 剥离单 Tab WeakMap 节点 ID，保留跨 Tab 稳定内容签名
+    if (parts.length >= 6) {
+      return 'xtab|' + parts[0] + '|' + parts[3] + '|' + parts[4] + '|' + parts.slice(5).join('|');
+    }
+    return '';
+  }
+
+  // v1.10/v1.15: Action Ledger 状态机（pending / confirmed / unknown，单 Key 会话存储 + 自动 GC + 跨 Tab BroadcastChannel 实时同步）
   const actionLedger = new Map();
 
   function getLedgerStorageKey(pathname = location.pathname) {
@@ -859,10 +943,14 @@
       expiresAt: now + ttlMs,
     };
     actionLedger.set(fp, rec);
+    const crossKey = status === 'confirmed' ? extractCrossTabConfirmKey(fp) : '';
+    if (crossKey) {
+      actionLedger.set(crossKey, { ...rec, fromTabId: tabId });
+    }
     persistLedgerToStorage(location.pathname);
     try {
       if (typeof bc !== 'undefined' && bc) {
-        bc.postMessage({ type: 'LEDGER_UPDATE', tabId, pathname: location.pathname, fp, rec });
+        bc.postMessage({ type: 'LEDGER_UPDATE', tabId, pathname: location.pathname, fp, crossKey, rec });
       }
     } catch {}
     return rec;
@@ -879,6 +967,16 @@
         return true;
       }
       actionLedger.delete(fp);
+    }
+    const crossKey = extractCrossTabConfirmKey(fp);
+    if (crossKey) {
+      const xRec = actionLedger.get(crossKey);
+      if (xRec) {
+        if (now < Number(xRec.expiresAt || 0) && xRec.fromTabId && xRec.fromTabId !== tabId) {
+          return true;
+        }
+        if (now >= Number(xRec.expiresAt || 0)) actionLedger.delete(crossKey);
+      }
     }
     try {
       const sTs = Number(sessionStorage.getItem(SESSION_CLICKED_PREFIX + fp) || 0);
@@ -1903,25 +2001,27 @@
     if (!btn || handledNodes.has(btn)) return false;
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
     if (isExplicitRejectOrCancelButton(btn)) return false;
-    if (!isElementVisible(btn)) return false;
+    if (!isElementVisible(btn, { allowZeroRectWhenUnfocused: true })) return false;
     if (!allowAnyNonReject && !isSafeConfirmButtonText(btn)) return false;
     if (fp && (isFingerprintRecentlyClicked(fp) || isInflightClickCoolingDown(fp))) return false;
     return true;
   }
 
-  // v1.12: 默认单次原生 el.click()（配 focus({ preventScroll: true }) 与 block:'center' 居中滚动防遮挡）；
-  // 二次重试或非原生 [role="button"] 时派发完整 Angular Material / MatRipple 序列：pointerdown -> mousedown -> pointerup -> mouseup -> click
+  // v1.12/v1.15: 默认单次原生 el.click()；非聚焦或后台 Tab 下同样允许页内无感 scrollIntoView 唤醒虚拟滚动与 content-visibility，
+  // 且在后台/非聚焦首击时不强依赖 OS 窗口焦点 focus()，二次重试或非原生 [role="button"] 派发完整 Pointer + Mouse + Click 序列
   function dispatchRobustClick(btn, { fallbackPointer = false, scroll = true } = {}) {
     if (!btn || !btn.isConnected) return false;
     if (scroll) {
       try {
-        if (!document.hidden && !isUserActivelyTypingOrInteracting(5000) && typeof btn.scrollIntoView === 'function') {
+        if (!isUserActivelyTypingOrInteracting(5000) && typeof btn.scrollIntoView === 'function') {
           btn.scrollIntoView({ block: 'center', behavior: 'instant' });
         }
       } catch {}
     }
     try {
-      if (typeof btn.focus === 'function') btn.focus({ preventScroll: true });
+      if ((isTabActivelyFocused() || fallbackPointer) && typeof btn.focus === 'function') {
+        btn.focus({ preventScroll: true });
+      }
     } catch {}
     const isNativeButton = (btn.tagName || '').toUpperCase() === 'BUTTON';
     if (!fallbackPointer && isNativeButton) {
@@ -2012,14 +2112,14 @@
       const trigger =
         queryAllWithShallowShadow(row, 'button[aria-expanded="false"], [role="button"][aria-expanded="false"]', 3)[0] ||
         queryAllWithShallowShadow(row, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 3).find(
-          (b) => !isExplicitRejectOrCancelButton(b) && isElementVisible(b)
+          (b) => !isExplicitRejectOrCancelButton(b) && isElementVisible(b, { allowZeroRectWhenUnfocused: true })
         ) ||
         null;
-      if (trigger && isElementVisible(trigger)) {
+      if (trigger && isElementVisible(trigger, { allowZeroRectWhenUnfocused: true })) {
         subagentExpandCooldowns.set(row, now);
-        console.log('[Gemini Auto-Confirm v1.12] expanding blocked remy-subagents-status-row to reveal confirmation card');
+        console.log('[Gemini Auto-Confirm v1.15] expanding blocked remy-subagents-status-row to reveal confirmation card');
         try {
-          dispatchRobustClick(trigger, { fallbackPointer: false, scroll: false });
+          dispatchRobustClick(trigger, { fallbackPointer: false, scroll: !isTabActivelyFocused() });
           expanded += 1;
         } catch {}
       }
@@ -2169,7 +2269,7 @@
       const dlgText = (dlg.innerText || dlg.textContent || '').replace(/\s+/g, ' ').trim();
       if (/(休息一下|Take a break)/i.test(dlgText)) return;
       const rawBtns = queryAllWithShallowShadow(dlg, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 4).filter(
-        (b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && isElementVisible(b) && !(typeof b.closest === 'function' && b.closest('[role="menu"], [role="listbox"]'))
+        (b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && isElementVisible(b, { allowZeroRectWhenUnfocused: true }) && !(typeof b.closest === 'function' && b.closest('[role="menu"], [role="listbox"]'))
       );
       if (rawBtns.length === 0) return;
       const hasSecondarySibling = rawBtns.length >= 2 && rawBtns.some((b) => {
@@ -3147,7 +3247,14 @@
       return true;
     }
 
-    // 前台：仅在 force（如切回 Tab 补齐后台更新或点「到最新」）或用户未上滚且距离底部较近时跟随，绝不抢用户阅读滚动
+    // v1.15: 非聚焦可见窗口（!isTabActivelyFocused()）且用户未主动上滚暂停时，不受 260px 阈值截断，确保底部新确认卡始终滚入视口完成 IntersectionObserver 水合
+    if (!isTabActivelyFocused() && !userPausedAutoFollow && !isUserActivelyTypingOrInteracting(15000)) {
+      lastAutoFollowScrollTs = now;
+      performScrollOnce();
+      return true;
+    }
+
+    // 聚焦前台：仅在 force（如切回 Tab 补齐后台更新或点「到最新」）或用户未上滚且距离底部较近时跟随，绝不抢用户阅读滚动
     if (force || (!userPausedAutoFollow && dist <= 260)) {
       lastAutoFollowScrollTs = now;
       performScrollOnce();
@@ -5327,13 +5434,17 @@
         (snap.hasPendingRequestNode || snap.lastRespIsConfirmOnly || snap.hasAnimatedFooter));
 
     if (needsConfirmHydrationReload) {
+      if (!isTabActivelyFocused()) {
+        nudgeUnhydratedConfirmCards();
+      }
+      const fastReloadWaitMs = document.hidden ? UNHYDRATED_CONFIRM_FAST_RELOAD_MS : UNHYDRATED_CONFIRM_VISIBLE_RELOAD_MS;
       if (unhydratedConfirmSinceTs === 0) {
         unhydratedConfirmSinceTs = now;
       } else if (
         state.autoRefresh &&
         watchState.isLeaderTab &&
-        now - unhydratedConfirmSinceTs >= UNHYDRATED_CONFIRM_FAST_RELOAD_MS &&
-        now - pageBootAt >= UNHYDRATED_RELOAD_COOLDOWN_MS &&
+        now - unhydratedConfirmSinceTs >= fastReloadWaitMs &&
+        now - pageBootAt >= UNHYDRATED_BOOT_FLOOR_MS &&
         now - lastClickTs >= POST_CLICK_COOLDOWN_MS &&
         now - (watchState.lastFastHealReloadTs || 0) >= UNHYDRATED_RELOAD_COOLDOWN_MS &&
         !hasUnsentUserDraft() &&
@@ -5653,12 +5764,199 @@
 
   let heartbeatIntervalId = null;
   let confirmPollIntervalId = null;
+  let bgPulseEmitIntervalId = null;
   let observer = null;
+
+  // ==================== 8.1 后台 / 非聚焦免冻结与零节流执行引擎 (v1.15) ====================
+  const bgEngineStats = {
+    keepAliveActive: false,
+    keepAliveStarts: 0,
+    keepAliveTicks: 0,
+    bgPulseSentCount: 0,
+    bgPulseReceivedCount: 0,
+    lastBgPulseAt: 0,
+    urgentDispatches: 0,
+    hydrationNudges: 0,
+  };
+  let lastBgPulseSeenTs = 0;
+  let lastHydrationNudgeTs = 0;
+  let bgRtcPc1 = null;
+  let bgRtcPc2 = null;
+  let bgRtcDc1 = null;
+  let bgRtcDc2 = null;
+  let bgRtcPingTimer = null;
+  let bgRtcStarting = false;
+  let activeVerifyPollFn = null;
+  let activeAdvanceQueueFn = null;
+  const confirmRetryDeadlines = new Map(); // fp -> { dueTs, fire }
+
+  function nudgeUnhydratedConfirmCards() {
+    const now = Date.now();
+    if (now - lastHydrationNudgeTs < 2200) return false;
+    if (isUserActivelyTypingOrInteracting(5000)) return false;
+    const responses = document.querySelectorAll('model-response');
+    const last = responses.length > 0 ? responses[responses.length - 1] : null;
+    if (!last) return false;
+    const unhydratedCard = queryAllWithShallowShadow(
+      last,
+      '.attachment-container.action-card.pending, .attachment-container.action-card, action-card, remy-subagents-status-row',
+      4
+    ).find((el) => queryAllWithShallowShadow(el, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 3).length === 0);
+    const pendingPrompt = !unhydratedCard
+      ? Array.from(last.querySelectorAll('p.pending, span.pending')).find((p) => CONFIRM_PROMPT_TEXT_RE.test(p.innerText || ''))
+      : null;
+    const target = unhydratedCard || pendingPrompt;
+    if (!target) return false;
+
+    lastHydrationNudgeTs = now;
+    bgEngineStats.hydrationNudges += 1;
+    try {
+      performScrollOnce();
+      if (typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ block: 'center', behavior: 'instant' });
+      }
+      const sc = findChatScroller();
+      if (sc) sc.dispatchEvent(new Event('scroll', { bubbles: false }));
+      window.dispatchEvent(new Event('resize'));
+    } catch {}
+    return true;
+  }
+
+  function stopBackgroundKeepAlive() {
+    if (bgRtcPingTimer) {
+      clearTimeout(bgRtcPingTimer);
+      bgRtcPingTimer = null;
+    }
+    bgRtcStarting = false;
+    bgEngineStats.keepAliveActive = false;
+    try { if (bgRtcDc1) bgRtcDc1.close(); } catch {}
+    try { if (bgRtcDc2) bgRtcDc2.close(); } catch {}
+    try { if (bgRtcPc1) bgRtcPc1.close(); } catch {}
+    try { if (bgRtcPc2) bgRtcPc2.close(); } catch {}
+    bgRtcDc1 = null;
+    bgRtcDc2 = null;
+    bgRtcPc1 = null;
+    bgRtcPc2 = null;
+  }
+
+  async function startBackgroundKeepAliveIfSupported() {
+    if (instanceDisposed || bgEngineStats.keepAliveActive || bgRtcStarting) return;
+    if (typeof RTCPeerConnection !== 'function') return;
+    bgRtcStarting = true;
+    try {
+      const pc1 = new RTCPeerConnection({ iceServers: [] });
+      const pc2 = new RTCPeerConnection({ iceServers: [] });
+      bgRtcPc1 = pc1;
+      bgRtcPc2 = pc2;
+      pc1.onicecandidate = (e) => { if (e && e.candidate && bgRtcPc2 === pc2) pc2.addIceCandidate(e.candidate).catch(() => {}); };
+      pc2.onicecandidate = (e) => { if (e && e.candidate && bgRtcPc1 === pc1) pc1.addIceCandidate(e.candidate).catch(() => {}); };
+      const dc1 = pc1.createDataChannel('gac-bg-keepalive');
+      bgRtcDc1 = dc1;
+      pc2.ondatachannel = (ev) => {
+        if (bgRtcPc2 !== pc2) return;
+        bgRtcDc2 = ev.channel;
+        bgRtcDc2.onmessage = () => {
+          if (instanceDisposed || !bgEngineStats.keepAliveActive) return;
+          bgEngineStats.keepAliveTicks += 1;
+          if (document.hidden || !isTabActivelyFocused()) {
+            onBackgroundWakeTick('rtc-keepalive');
+          }
+        };
+      };
+      const offer = await pc1.createOffer();
+      await pc1.setLocalDescription(offer);
+      await pc2.setRemoteDescription(offer);
+      const answer = await pc2.createAnswer();
+      await pc2.setLocalDescription(answer);
+      await pc1.setRemoteDescription(answer);
+      if (instanceDisposed || bgRtcPc1 !== pc1) {
+        try { pc1.close(); pc2.close(); } catch {}
+        return;
+      }
+      bgEngineStats.keepAliveActive = true;
+      bgEngineStats.keepAliveStarts += 1;
+      const scheduleRtcPing = () => {
+        if (instanceDisposed || !bgEngineStats.keepAliveActive || bgRtcDc1 !== dc1) return;
+        bgRtcPingTimer = setTimeout(() => {
+          bgRtcPingTimer = null;
+          if (instanceDisposed || !bgEngineStats.keepAliveActive || bgRtcDc1 !== dc1) return;
+          try {
+            if (dc1.readyState === 'open' && (document.hidden || !isTabActivelyFocused())) {
+              dc1.send('1');
+            }
+          } catch {}
+          scheduleRtcPing();
+        }, 1600);
+      };
+      scheduleRtcPing();
+    } catch {
+      stopBackgroundKeepAlive();
+    } finally {
+      bgRtcStarting = false;
+    }
+  }
+
+  function syncBackgroundKeepAlive() {
+    const shouldKeepAlive =
+      !instanceDisposed &&
+      state &&
+      state.enabled &&
+      watchState.isConversationPage &&
+      (document.hidden || !isTabActivelyFocused()) &&
+      !watchState.completedLatch &&
+      (watchState.active || watchState.isTaskRunning || confirmQueueDraining || confirmClickQueue.length > 0) &&
+      watchState.statusLabel !== 'COMPLETED' &&
+      watchState.statusLabel !== 'ERROR' &&
+      watchState.statusLabel !== 'STALLED';
+    if (shouldKeepAlive) {
+      if (!bgEngineStats.keepAliveActive && !bgRtcStarting) {
+        startBackgroundKeepAliveIfSupported();
+      }
+    } else if (bgEngineStats.keepAliveActive || bgRtcStarting || bgRtcPc1) {
+      stopBackgroundKeepAlive();
+    }
+  }
+
+  let lastBgWakeEvalTs = 0;
+  function onBackgroundWakeTick(_source = 'bg-pulse') {
+    if (instanceDisposed) return;
+    const now = Date.now();
+    // 1. 优先推进受后台 setTimeout 节流卡住的确认校验、多卡节拍与重试定时器
+    if (confirmQueueDraining && typeof activeVerifyPollFn === 'function') {
+      try { activeVerifyPollFn(); } catch {}
+    }
+    if (confirmQueueDraining && typeof activeAdvanceQueueFn === 'function' && activeDrainStartedAt > 0 && now - activeDrainStartedAt >= SWARM_CLICK_PACE_MS) {
+      try { activeAdvanceQueueFn(); } catch {}
+    }
+    if (confirmRetryDeadlines.size > 0) {
+      for (const [fpKey, entry] of Array.from(confirmRetryDeadlines.entries())) {
+        if (entry && now >= entry.dueTs) {
+          confirmRetryDeadlines.delete(fpKey);
+          try { entry.fire(); } catch {}
+        }
+      }
+    }
+    // 2. 立即执行免节流确认扫描与点击派发
+    if (state.enabled) {
+      runConfirmDispatchPass();
+    }
+    // 3. 每 4s 驱动一次后台状态机巡检、主节点续租、未水合卡片唤醒与完成感知
+    if (now - lastBgWakeEvalTs >= 4000) {
+      lastBgWakeEvalTs = now;
+      reconciler.lastEvalAt = now;
+      ensureConversationDefaults();
+      evaluateWatchState();
+      syncBackgroundKeepAlive();
+      if (document.hidden) {
+        broadcastSidebarSnapshotIfFresh(false);
+      }
+    }
+  }
 
   const initialDefaultsCfg = loadDefaultsCfg();
 
   const state = {
-    version: '1.14.0',
+    version: '1.15.0',
     tabId,
     enabled: loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED),
     blockDanger: loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER),
@@ -6001,7 +6299,18 @@
       if (modeDefaultsTimer) clearTimeout(modeDefaultsTimer);
       if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
       if (confirmPollIntervalId) clearInterval(confirmPollIntervalId);
+      if (bgPulseEmitIntervalId) clearInterval(bgPulseEmitIntervalId);
       if (traceTickIntervalId) clearInterval(traceTickIntervalId);
+      stopBackgroundKeepAlive();
+      urgentTaskQueue.length = 0;
+      if (urgentChannel) {
+        try {
+          urgentChannel.port1.onmessage = null;
+          urgentChannel.port1.close();
+          urgentChannel.port2.close();
+        } catch {}
+        urgentChannel = null;
+      }
       if (observer) observer.disconnect();
       if (titleObserver) {
         titleObserver.disconnect();
@@ -6061,6 +6370,13 @@
         dismissedNudgeCount: state.dismissedNudgeCount,
         lastDismissedNudgeAt: state.lastDismissedNudgeAt,
         defaults: { ...defaultsState },
+        backgroundEngine: {
+          ...bgEngineStats,
+          hidden: !!document.hidden,
+          tabHasFocus: isTabActivelyFocused(),
+          queueLength: confirmClickQueue.length,
+          queueDraining: confirmQueueDraining,
+        },
         contentSnapshot: snap,
         watch: {
           ...watchState,
@@ -6152,6 +6468,20 @@
         if (!state.autoRefresh) clearRefreshTimer();
         else evaluateWatchState();
         renderBadgeText();
+      } else if (msg.type === 'bg-pulse') {
+        const pulseTs = Number(msg.ts) || Date.now();
+        lastBgPulseSeenTs = Math.max(lastBgPulseSeenTs, pulseTs);
+        bgEngineStats.bgPulseReceivedCount += 1;
+        bgEngineStats.lastBgPulseAt = pulseTs;
+        if (document.hidden || !isTabActivelyFocused()) {
+          scheduleImmediateTask(() => onBackgroundWakeTick('bc-pulse'));
+        }
+      } else if (msg.type === 'LEDGER_UPDATE' && msg.pathname === currentPath && msg.rec && typeof msg.rec === 'object') {
+        const now = Date.now();
+        if (Number(msg.rec.expiresAt) > now) {
+          if (msg.fp) actionLedger.set(msg.fp, { ...msg.rec, fromTabId: msg.tabId });
+          if (msg.crossKey) actionLedger.set(msg.crossKey, { ...msg.rec, fromTabId: msg.tabId });
+        }
       } else if (msg.type === 'sidebar-snapshot' && msg.items && typeof msg.items === 'object') {
         const msgTs = Number(msg.ts) || 0;
         if (msgTs >= remoteSidebarState.ts && (msg.fromVisible || !remoteSidebarState.fromVisible || Date.now() - remoteSidebarState.ts > 20000)) {
@@ -6163,7 +6493,10 @@
             const st = msg.items[myConvId];
             if (st === 'UNREAD_DONE' || st === 'NEEDS_INPUT' || st === 'TASK_ITEM' || st === 'IN_PROGRESS') {
               evaluateWatchState();
-              if (st === 'NEEDS_INPUT') scheduleScan();
+              if (st === 'NEEDS_INPUT') {
+                scheduleImmediateTask(() => runConfirmDispatchPass());
+                scheduleScan(3);
+              }
             }
           }
         }
@@ -6196,6 +6529,7 @@
     confirmVerifyTimers.clear();
     for (const tid of confirmRetryTimers.values()) clearTimeout(tid);
     confirmRetryTimers.clear();
+    confirmRetryDeadlines.clear();
     confirmRetryCounts.clear();
     inflightClickTimestamps.clear();
     while (confirmClickQueue.length > 0) {
@@ -6204,6 +6538,8 @@
     }
     activeDrainItem = null;
     activeDrainStartedAt = 0;
+    activeVerifyPollFn = null;
+    activeAdvanceQueueFn = null;
     confirmQueueDraining = false;
   }
 
@@ -6248,10 +6584,15 @@
     if (instanceDisposed) return;
     // v1.12: 后台 Tab setTimeout 节流逃逸——若当前活跃项已确认或已超过节拍窗口，允许 MutationObserver 直接推进队列
     if (confirmQueueDraining) {
+      const doneNow = !!(activeDrainItem && isConfirmButtonVerifiedDone(activeDrainItem.card, activeDrainItem.btn, activeDrainItem.btnSig));
+      if (doneNow && typeof activeVerifyPollFn === 'function') {
+        const verifyFn = activeVerifyPollFn;
+        try { verifyFn(); } catch {}
+        if (!confirmQueueDraining) return;
+      }
       if (
         activeDrainItem &&
-        (isConfirmButtonVerifiedDone(activeDrainItem.card, activeDrainItem.btn, activeDrainItem.btnSig) ||
-          Date.now() - activeDrainStartedAt >= SWARM_CLICK_PACE_MS)
+        (doneNow || Date.now() - activeDrainStartedAt >= SWARM_CLICK_PACE_MS)
       ) {
         if (confirmQueuePaceTimer) {
           clearTimeout(confirmQueuePaceTimer);
@@ -6260,6 +6601,8 @@
         confirmQueueDraining = false;
         activeDrainItem = null;
         activeDrainStartedAt = 0;
+        activeVerifyPollFn = null;
+        activeAdvanceQueueFn = null;
       } else {
         return;
       }
@@ -6328,14 +6671,17 @@
       if (activeDrainItem === nextItem) {
         activeDrainItem = null;
         activeDrainStartedAt = 0;
+        activeVerifyPollFn = null;
+        activeAdvanceQueueFn = null;
         confirmQueueDraining = false;
       }
       if (confirmClickQueue.length > 0) {
-        queueMicrotask(() => drainConfirmQueue());
+        scheduleImmediateTask(() => drainConfirmQueue());
       } else {
         scheduleSwarmFollowupScan(500);
       }
     };
+    activeAdvanceQueueFn = advanceQueue;
 
     const attempt = (confirmRetryCounts.get(fp) || 0) + 1;
     confirmRetryCounts.set(fp, attempt);
@@ -6424,18 +6770,28 @@
         inflightClickTimestamps.delete(fp);
         const stillActionable = btn.isConnected && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
         if (stillActionable && attempt < MAX_CONFIRM_RETRIES) {
-          const retryDelayMs = attempt === 1 ? 1200 : 2500;
+          const retryDelayMs = attempt === 1 ? 1000 : 2000;
           setLedgerEntry(fp, 'pending', retryDelayMs, 'confirm_card');
           recordTraceEvent('confirm-click', '🔁 点击未生效，准备重试 (' + attempt + '/' + MAX_CONFIRM_RETRIES + ')', (extractCleanButtonText(btn) || '确认').slice(0, 24));
           renderBadgeText();
-          const rt = setTimeout(() => {
+          let retryFired = false;
+          const fireRetry = () => {
+            if (retryFired) return;
+            retryFired = true;
+            const prevTid = confirmRetryTimers.get(fp);
+            if (prevTid) clearTimeout(prevTid);
             confirmRetryTimers.delete(fp);
+            confirmRetryDeadlines.delete(fp);
             if (!instanceDisposed && gen === routeGeneration && currentPath === origPath && state.enabled) {
               actionLedger.delete(fp);
+              inflightClickTimestamps.delete(fp);
               persistLedgerToStorage(origPath);
+              scheduleImmediateTask(() => runConfirmDispatchPass());
               scheduleScan(3);
             }
-          }, retryDelayMs);
+          };
+          confirmRetryDeadlines.set(fp, { dueTs: Date.now() + retryDelayMs, fire: fireRetry });
+          const rt = setTimeout(fireRetry, retryDelayMs);
           confirmRetryTimers.set(fp, rt);
           advanceQueue();
           return;
@@ -6450,8 +6806,17 @@
         advanceQueue();
       }
     };
-    verifyTid = setTimeout(pollConfirmVerify, SWARM_VERIFY_POLL_MS);
-    confirmVerifyTimers.add(verifyTid);
+    activeVerifyPollFn = pollConfirmVerify;
+    if (isConfirmButtonVerifiedDone(card, btn, btnSig)) {
+      scheduleImmediateTask(() => {
+        if (!instanceDisposed && activeVerifyPollFn === pollConfirmVerify) {
+          pollConfirmVerify();
+        }
+      });
+    } else {
+      verifyTid = setTimeout(pollConfirmVerify, SWARM_VERIFY_POLL_MS);
+      confirmVerifyTimers.add(verifyTid);
+    }
   }
 
   function runConfirmDispatchPass() {
@@ -6461,9 +6826,12 @@
 
     let candidates = findConfirmButtons();
     if (candidates.length === 0) {
-      // v1.12: 若当前无可见确认卡但存在阻塞态 Swarm 子智能体行，自动展开以露出确认卡
+      // v1.12/v1.15: 若当前无可见确认卡但存在阻塞态 Swarm 子智能体行，自动展开以露出确认卡（后台同时走 MessageChannel 快速复扫）
       if (tryExpandBlockedSubagentRows() > 0) {
-        scheduleSwarmFollowupScan(350);
+        scheduleImmediateTask(() => { if (!instanceDisposed && state.enabled) runConfirmDispatchPass(); });
+        scheduleSwarmFollowupScan(300);
+      } else if (!isTabActivelyFocused()) {
+        nudgeUnhydratedConfirmCards();
       }
       if (confirmClickQueue.length > 0) {
         drainConfirmQueue();
@@ -6484,6 +6852,9 @@
     }
   }
 
+  let urgentBypassScheduled = false;
+  let lastUrgentBypassAt = 0;
+
   const reconciler = {
     queued: false,
     running: false,
@@ -6494,15 +6865,31 @@
     request(level = 2) {
       if (instanceDisposed || level <= 0) return;
       this.dirtyLevel = Math.max(this.dirtyLevel, level);
-      if (this.running) return;
       const now = Date.now();
-      const minGap = document.hidden
-        ? (this.dirtyLevel >= 3 ? 400 : 1800)
-        : (this.dirtyLevel >= 3 ? 120 : this.dirtyLevel === 2 ? 450 : 1800);
+      const unfocusedOrHidden = document.hidden || !isTabActivelyFocused();
+
+      // v1.15: 后台/非聚焦标签页遇到 level===3 紧急确认卡变更时，绝不落入被 Chrome 节流 1s~60s 的 setTimeout！
+      // 即使上一次流式 flush 刚在几十毫秒前跑过，也直接走 MessageChannel 零延迟通道立刻派发确认点击
+      if (level >= 3 && unfocusedOrHidden && !urgentBypassScheduled && now - lastUrgentBypassAt >= 35) {
+        urgentBypassScheduled = true;
+        scheduleImmediateTask(() => {
+          urgentBypassScheduled = false;
+          lastUrgentBypassAt = Date.now();
+          bgEngineStats.urgentDispatches += 1;
+          if (!instanceDisposed && state.enabled) {
+            runConfirmDispatchPass();
+          }
+        });
+      }
+
+      if (this.running) return;
+      const minGap = unfocusedOrHidden
+        ? (this.dirtyLevel >= 3 ? 60 : 1200)
+        : (this.dirtyLevel >= 3 ? 100 : this.dirtyLevel === 2 ? 450 : 1800);
       const remaining = Math.max(0, minGap - (now - this.lastRunAt));
 
       if (this.queued) {
-        if (this.dirtyLevel >= 3 && remaining < 200 && scanTimer) {
+        if (this.dirtyLevel >= 3 && (unfocusedOrHidden || remaining < 200) && scanTimer) {
           clearTimeout(scanTimer);
           scanTimer = null;
           this.queued = false;
@@ -6511,9 +6898,9 @@
         }
       }
       this.queued = true;
-      // v1.12: 后台 Tab 下 Chrome 会将 setTimeout(..., 0) 强节流至 60s；remaining===0 且高优时直走 queueMicrotask 免疫后台定时器冻结
-      if (remaining === 0 && (document.hidden || this.dirtyLevel >= 3)) {
-        queueMicrotask(() => {
+      // v1.15: 后台或高优确认任务优先走 MessageChannel (scheduleImmediateTask)，彻底免疫后台 setTimeout 60s 冻结
+      if (remaining === 0 || (this.dirtyLevel >= 3 && unfocusedOrHidden)) {
+        scheduleImmediateTask(() => {
           if (instanceDisposed || !this.queued) return;
           this.queued = false;
           this.flush();
@@ -6540,6 +6927,7 @@
           this.lastEvalAt = now;
           ensureConversationDefaults();
           evaluateWatchState();
+          syncBackgroundKeepAlive();
         }
         if (document.hidden) {
           broadcastSidebarSnapshotIfFresh(false);
@@ -6547,7 +6935,7 @@
       } finally {
         this.running = false;
         if (this.dirtyLevel > 0 && !instanceDisposed) {
-          queueMicrotask(() => this.request(this.dirtyLevel));
+          scheduleImmediateTask(() => this.request(this.dirtyLevel));
         }
       }
     },
@@ -6606,8 +6994,13 @@
       }
       ensureConversationDefaults();
       onPageLifecycleWake('visible');
+      syncBackgroundKeepAlive();
     } else {
       saveTraceSession();
+      syncBackgroundKeepAlive();
+      if (state.enabled) {
+        scheduleImmediateTask(() => runConfirmDispatchPass());
+      }
     }
   }
   function onDocFreeze() {
@@ -6715,8 +7108,20 @@
     return 0;
   }
 
+  let mutationVerifyScheduled = false;
   observer = new MutationObserver((mutations) => {
     if (instanceDisposed) return;
+    // v1.15: 若当前正等待某张确认卡点击后的置灰/卸载反馈，任意相关 DOM 变更直接通过 MessageChannel 0ms 驱动 pollConfirmVerify，
+    // 让后台 Swarm 多卡批确认无需等待被节流的 setTimeout(200/450) 即可毫秒级级联点完所有卡片
+    if (confirmQueueDraining && typeof activeVerifyPollFn === 'function' && !mutationVerifyScheduled) {
+      mutationVerifyScheduled = true;
+      scheduleImmediateTask(() => {
+        mutationVerifyScheduled = false;
+        if (!instanceDisposed && confirmQueueDraining && typeof activeVerifyPollFn === 'function') {
+          try { activeVerifyPollFn(); } catch {}
+        }
+      });
+    }
     let maxLevel = 0;
     for (let i = 0; i < mutations.length; i++) {
       const lvl = classifyMutation(mutations[i]);
@@ -6743,11 +7148,26 @@
     }
   }, FAST_CONFIRM_POLL_MS);
 
+  // v1.15: 任意可见 Gemini 标签页每 1.5s 向同 Profile 后台标签页广播一次免节流 I/O 脉冲（单脉冲自动去重，多开窗口不放大流量）
+  if (bc) {
+    bgPulseEmitIntervalId = setInterval(() => {
+      if (instanceDisposed || document.hidden) return;
+      const now = Date.now();
+      if (now - lastBgPulseSeenTs < BG_PULSE_INTERVAL_MS - 320) return;
+      lastBgPulseSeenTs = now;
+      bgEngineStats.bgPulseSentCount += 1;
+      try {
+        bc.postMessage({ type: 'bg-pulse', tabId, ts: now });
+      } catch {}
+    }, BG_PULSE_INTERVAL_MS);
+  }
+
   heartbeatIntervalId = setInterval(() => {
     if (instanceDisposed) return;
     dismissWellbeingNudgesIfPresent();
     ensureConversationDefaults();
     evaluateWatchState();
+    syncBackgroundKeepAlive();
     broadcastSidebarSnapshotIfFresh(false);
   }, HEARTBEAT_MS);
 
