@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Confirm (Tasks / MCP)
 // @namespace    https://gemini.google.com/
-// @version      1.13.0
-// @description  Full-Auto Gemini Web Task/Chat assistant (v1.13): Configurable default Mode (Task/Chat/Keep), Model (Neon/Carbon/Helium/Argon/Auto/Custom + live discovery) & Thinking Effort (High/Medium/Low/Keep), Swarm unmount-stable auto-confirm & route-safe lifecycle
+// @version      1.14.0
+// @description  Full-Auto Gemini Web Task/Chat assistant (v1.14): Stale sidebar/aria-busy penetration, terminal error/delay detection, quiet-wait vs stall grading, 60s oscillation completion latch, plus configurable default Mode, Model & Thinking Effort
 // @match        https://gemini.google.com/*
 // @grant        none
 // @run-at       document-idle
@@ -173,9 +173,11 @@
 
   const LOAD_GRACE_MS = 15000;                    // 页面加载基础水合宽限期 15s
   const MAX_HYDRATION_WAIT_MS = 45000;            // 多 Tab 并发水合最大宽限 45s
-  const DONE_STABLE_MS = 35000;                   // 连续 35s 无运行信号且通过真完成门禁才判定「真正做完」
-  const DONE_STABLE_NO_GOAL_FOOTER_MS = 75000;    // Task 模式多步确认后若无 goal-status-footer，需连续 75s 静止且无确认卡
-  const CONTENT_QUIET_FOR_DONE_MS = 25000;        // 最后一条回复内容至少静止 25s 才允许进入完结倒计时
+  const DONE_STABLE_MS = 35000;                   // 无显式完成底栏时的兜底稳定窗口 35s
+  const DONE_STABLE_NO_GOAL_FOOTER_MS = 75000;    // Task 模式多步确认后无任何显式完成标志时的保守兜底窗口 75s
+  const DONE_EXPLICIT_FAST_MS = 3500;             // v1.14: 已出现 .response-footer.complete / FollowUp 按钮 / 完成胶囊且 stop=false 时的快速确认窗口 3.5s
+  const CONTENT_QUIET_FOR_DONE_MS = 25000;        // 无显式完成标志时最后一条回复至少静止 25s
+  const QUIET_WAIT_THRESHOLD_MS = 45000;          // v1.14: 无 stop 按钮且内容静默 >=45s 切换为「🟡 静默等待」，区分真实流式输出
   const POST_CLICK_COOLDOWN_MS = 30000;           // 点击确认按钮后至少 30s 内禁止刷新
   const POST_CLICK_DONE_GUARD_MS = 45000;         // 点击确认按钮后 45s 内严禁判定 COMPLETED（防后台命令执行间隙误报）
   const UNHYDRATED_CONFIRM_FAST_RELOAD_MS = 35000;// 后台未水合确认卡占位符持续 35s 仍未渲染按钮即触发水合刷新
@@ -251,15 +253,32 @@
   function markUserInteraction() {
     lastUserInteractionTs = Date.now();
   }
+  let lastTrustedUserSubmitTs = 0;
+
+  function clearTerminalCompletionLatch(reason = '') {
+    if (typeof watchState !== 'undefined' && watchState && watchState.completedLatch) {
+      watchState.completedLatch = null;
+      saveWatchSession(watchState.pathname || location.pathname, watchState);
+      if (reason) {
+        console.log('[Gemini Auto-Confirm v1.14] cleared terminal latch:', reason);
+      }
+    }
+  }
+
   function markEditorTypingIfApplicable(e) {
     if (!e || !e.isTrusted) return;
     if (isOwnUiEventTarget(e.target)) return;
+    const t = e.target;
+    const inChatInput = !!(t && typeof t.closest === 'function' && (t.isContentEditable || t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.closest('rich-textarea, .text-input-field')));
     if (e.type === 'keydown') {
       const k = e.key || '';
+      if (k === 'Enter' && !e.shiftKey && !e.isComposing && inChatInput) {
+        lastTrustedUserSubmitTs = Date.now();
+        clearTerminalCompletionLatch('user-enter-submit');
+      }
       if (k === 'Shift' || k === 'Control' || k === 'Alt' || k === 'Meta' || k === 'Tab' || k === 'Escape') return;
     }
-    const t = e.target;
-    if (t && typeof t.closest === 'function' && (t.isContentEditable || t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.closest('rich-textarea, .text-input-field'))) {
+    if (inChatInput) {
       lastEditorKeyTs = Date.now();
     }
   }
@@ -526,6 +545,8 @@
           return {
             active: !!p.active,
             hadSubstantiveRun: !!p.hadSubstantiveRun,
+            statusLabel: p.statusLabel || (p.active ? 'RUNNING' : 'IDLE'),
+            completedLatch: p.completedLatch && typeof p.completedLatch === 'object' ? p.completedLatch : null,
             step: Math.max(0, Number(p.step) || 0),
             refreshCount: Math.max(0, Number(p.refreshCount) || 0),
             unchangedRefreshStreak: Math.max(0, Number(p.unchangedRefreshStreak) || 0),
@@ -545,6 +566,8 @@
     return {
       active: false,
       hadSubstantiveRun: false,
+      statusLabel: 'IDLE',
+      completedLatch: null,
       step: 0,
       refreshCount: 0,
       unchangedRefreshStreak: 0,
@@ -567,6 +590,8 @@
         JSON.stringify({
           active: !!data.active,
           hadSubstantiveRun: !!data.hadSubstantiveRun,
+          statusLabel: data.statusLabel || (data.active ? 'RUNNING' : 'IDLE'),
+          completedLatch: data.completedLatch || null,
           step: Math.max(0, Number(data.step) || 0),
           refreshCount: Math.max(0, Number(data.refreshCount) || 0),
           unchangedRefreshStreak: Math.max(0, Number(data.unchangedRefreshStreak) || 0),
@@ -1695,6 +1720,16 @@
     if (!target || typeof target.closest !== 'function') return;
     if (isOwnUiEventTarget(target)) return;
 
+    // 0. 用户在当前会话手动点击发送、追问快捷按钮（如 FollowUp「是」）、重新生成/重试按钮 -> 立即解锁完成/异常迟滞锁
+    const sendOrFollowUpTrigger = target.closest(
+      'input-area-v2 button[jslog^="173899;"], button.send-button, button[aria-label*="发送"], button[aria-label*="Send" i], follow-up button, button.follow-up-button, [jslog^="270376;"], elicitation-chip button, button[aria-label*="重试"], button[aria-label*="Retry" i], button[aria-label*="重新生成"], button[aria-label*="Regenerate" i]'
+    );
+    if (sendOrFollowUpTrigger) {
+      lastTrustedUserSubmitTs = Date.now();
+      clearTerminalCompletionLatch('user-click-send-or-followup');
+      scheduleScan(2);
+    }
+
     // 1. 用户点击「发起新对话」或左上角 Gemini 徽标 -> 重置新会话状态，使新会话重新应用配置的默认模式+模型+思考等级
     const newChatTrigger = target.closest(
       'gem-nav-list-item[data-test-id="new-chat-button"], a[href="/app"], [data-test-id="side-nav-sparkle-button"]'
@@ -1948,16 +1983,17 @@
     const blockedRows = [];
     for (const row of rows) {
       const txt = (row.innerText || row.textContent || '').replace(/\s+/g, ' ').trim();
-      const hasSpinner = !!queryAllWithShallowShadow(row, 'mat-progress-spinner, mat-spinner, mat-progress-bar, .thinking-dots-animation, [aria-busy="true"]', 3).length;
+      const spinners = queryAllWithShallowShadow(row, 'mat-progress-spinner, mat-spinner, mat-progress-bar, .thinking-dots-animation, thinking-dots-animation', 3);
+      const hasSpinner = spinners.length > 0;
       const hasCheckIcon = !!queryAllWithShallowShadow(row, '[fonticonname="check_circle"], [fonticon="check_circle"], [data-mat-icon-name="check_circle"]', 3).length;
       const hasWarnIcon = !!queryAllWithShallowShadow(row, '[fonticonname*="warning"], [fonticonname*="error"], [fonticonname*="pause"], [fonticonname*="pending"], [data-mat-icon-name*="warning"], [data-mat-icon-name*="pause"]', 3).length;
-      if (SUBAGENT_BLOCKED_TEXT_RE.test(txt) || (hasWarnIcon && !SUBAGENT_DONE_TEXT_RE.test(txt))) {
+      if (SUBAGENT_BLOCKED_TEXT_RE.test(txt) || (hasWarnIcon && !SUBAGENT_DONE_TEXT_RE.test(txt) && !hasCheckIcon)) {
         blocked += 1;
         blockedRows.push(row);
+      } else if ((hasCheckIcon || SUBAGENT_DONE_TEXT_RE.test(txt)) && !SUBAGENT_RUNNING_TEXT_RE.test(txt)) {
+        completed += 1;
       } else if (hasSpinner || (SUBAGENT_RUNNING_TEXT_RE.test(txt) && !SUBAGENT_DONE_TEXT_RE.test(txt))) {
         running += 1;
-      } else if (hasCheckIcon || SUBAGENT_DONE_TEXT_RE.test(txt)) {
-        completed += 1;
       }
     }
     return { total: rows.length, running, blocked, completed, rows, blockedRows };
@@ -2039,7 +2075,7 @@
     return [];
   }
 
-  const DIALOG_SECONDARY_BTN_RE = /(?:^|)(?:deny|reject|cancel|disallow|decline|don't\s+allow|never|close|dismiss|stop|skip|not\s+now|later)(?:|$)|(?:拒绝|不允许|取消|关闭|停止|跳过|稍后|暂不|以后再说)/i;
+  const DIALOG_SECONDARY_BTN_RE = /(?:^|\b)(?:deny|reject|cancel|disallow|decline|don't\s+allow|never|close|dismiss|stop|skip|not\s+now|later)(?:\b|$)|(?:拒绝|不允许|取消|关闭|停止|跳过|稍后|暂不|以后再说)/i;
   const DIALOG_CONFIRM_CONTEXT_RE = /(?:confirm|allow|approve|permission|authorize|continue|tool|command|execute|subagent|agent|确认|允许|批准|授权|权限|继续|执行|工具|命令|子智能体)/i;
 
   function findConfirmButtons() {
@@ -2047,7 +2083,7 @@
     const dangerBlockedCards = [];
     const seenBtns = new Set();
 
-    const specificCardSelector = 'remy-confirmation-card-v2, remy-confirmation-card, tool-confirmation-card, confirmation-card';
+    const specificCardSelector = 'remy-confirmation-card-v2, remy-confirmation-card, tool-confirmation-card, confirmation-card, gem-banner[data-test-id="consent-card-banner"]';
     const specificCards = queryAllWithShallowShadow(document, specificCardSelector, 4);
     // v1.12: 同步覆盖裸 <action-card> 自定义元素与 .attachment-container.action-card（排除内部已有专用确认卡的容器防父子重复）
     const broadCards = queryAllWithShallowShadow(document, '.attachment-container.action-card, action-card', 4).filter(
@@ -2261,7 +2297,8 @@
       const nowIso = new Date().toISOString();
       for (const a of links) {
         const href = a.getAttribute('href') || '';
-        const m = href.match(/\/app\/([a-zA-Z0-9_-]{8,32})/);
+        if (/^https?:\/\/(?!gemini\.google\.com\b)/i.test(href) || href.includes('accounts.google.com')) continue;
+        const m = href.match(/^(?:https?:\/\/gemini\.google\.com)?\/(?:u\/\d+\/)?app\/([a-zA-Z0-9_-]{8,32})(?:[/?#]|$)/);
         if (!m) continue;
         const hexId = m[1];
         const convId = hexId.startsWith('c_') ? hexId : 'c_' + hexId;
@@ -2305,7 +2342,13 @@
       if (!badge) {
         const convId = (pathname.split('/app/')[1] || '').split(/[/?#]/)[0];
         if (convId) {
-          badge = document.querySelector('a[href*="/app/' + convId + '"] remy-goal-status-badge');
+          const candidates = document.querySelectorAll('a[href*="/app/' + convId + '"]');
+          for (const a of candidates) {
+            const h = a.getAttribute('href') || '';
+            if (h.includes('accounts.google.com')) continue;
+            const b = a.querySelector('remy-goal-status-badge');
+            if (b) { badge = b; break; }
+          }
         }
       }
       if (!badge) return 'NONE';
@@ -2376,7 +2419,8 @@
       let digestParts = [];
       for (const a of links) {
         const href = a.getAttribute('href') || '';
-        const m = href.match(/\/app\/([a-zA-Z0-9_-]{8,32})/);
+        if (/^https?:\/\/(?!gemini\.google\.com\b)/i.test(href) || href.includes('accounts.google.com')) continue;
+        const m = href.match(/^(?:https?:\/\/gemini\.google\.com)?\/(?:u\/\d+\/)?app\/([a-zA-Z0-9_-]{8,32})(?:[/?#]|$)/);
         if (!m) continue;
         const convId = m[1].startsWith('c_') ? m[1] : 'c_' + m[1];
         const badge = a.querySelector('remy-goal-status-badge');
@@ -2453,6 +2497,10 @@
         'message-actions',
         'response-footer',
         'remy-goal-status-footer',
+        'remy-subagents-status-row',
+        'follow-up',
+        '.follow-up-container',
+        '.hotline-card-live-region',
         '.model-response-label-announcer',
         'thinking-dots-animation',
         'chat-loading-animation',
@@ -2499,6 +2547,9 @@
     let lastRespText = '';
     let pureAnswerText = '';
     let hasCompletedFooter = false;
+    let hasCompleteResponseFooter = false;
+    let hasFollowUpWidget = false;
+    let hasActionToolbar = false;
     let hasGoalFooter = false;
     let goalFooterText = '';
     let hasDeliverableChip = false;
@@ -2511,6 +2562,15 @@
     let hasUnhydratedConfirmCard = false;
     let lastRespIsConfirmOnly = false;
     let hasPendingWidgetInsideLast = false;
+    let runningSubagentCount = 0;
+    let blockedSubagentCount = 0;
+    let hasTerminalError = false;
+    let terminalErrorKind = '';
+    let terminalErrorText = '';
+
+    const TERMINAL_DELAY_BANNER_RE = /(?:Gemini\s+encountered\s+a\s+delay\s+while\s+processing\s+the\s+request|encountered\s+a\s+delay\s+while\s+processing|taking\s+longer\s+than\s+expected|request\s+timed\s+out|took\s+too\s+long\s+to\s+respond|处理请求时遇到延迟|请求(?:处理)?超时|响应超时|等待响应超时)/i;
+    const TERMINAL_ERROR_BANNER_RE = /(?:^(?:Sorry,\s*)?Something\s+went\s+wrong(?:\.|!|\s|$)|^(?:Sorry,\s*)?An\s+error\s+occurred(?:\.|!|\s|$)|Unable\s+to\s+process\s+your\s+request|Couldn't\s+complete\s+your\s+request|Could\s+not\s+generate\s+a\s+response|Failed\s+to\s+generate\s+response|Service\s+is\s+currently\s+unavailable|Too\s+many\s+requests|You've\s+reached\s+your\s+limit|^(?:抱歉[，,]\s*)?(?:出错了|出现错误|发生错误|请求出错|无法处理您的请求|生成失败|服务暂时不可用|请求过于频繁|已达到使用上限)(?:[。.!！\s]|$))/i;
+    const TERMINAL_INTERRUPTED_BANNER_RE = /(?:^(?:You\s+stopped\s+this\s+response|Response\s+(?:was\s+)?(?:stopped|interrupted))\.?$|^(?:您已停止此回答|已停止生成|回答已中断|响应已中断)[。.!！]?$)/i;
 
     if (responses.length > 0) {
       const last = responses[responses.length - 1];
@@ -2523,26 +2583,36 @@
       hasGoalFooter = !!goalFooterEl;
       goalFooterText = goalFooterEl ? (goalFooterEl.innerText || '').replace(/\s+/g, ' ').trim() : '';
 
+      hasCompleteResponseFooter = !!last.querySelector('.response-footer.complete');
+      hasFollowUpWidget = !!last.querySelector(
+        'follow-up, .follow-up-container, button.follow-up-button, [jslog^="270376;"], elicitation-chip, [data-test-id*="followup"], [data-test-id*="elicitation"]'
+      );
+      hasActionToolbar = !!last.querySelector('message-actions:not(.hide-action-bar)');
+
       hasDeliverableChip = !!last.querySelector(
         'immersive-entry-chip, inline-preview, web-preview, [data-test-id*="immersive"], [data-test-id*="canvas"]'
       );
 
+      // v1.12/v1.14: 先解析本轮 Swarm 子智能体状态行（注意忽略子智能体行内的 .thinking-dots-animation 与全局完成底栏互锁）
+      const subagentsStatus = parseSubagentsStatusRows(last);
+      runningSubagentCount = subagentsStatus.running;
+      blockedSubagentCount = subagentsStatus.blocked;
+      const hasActiveSubagents = runningSubagentCount > 0 || blockedSubagentCount > 0;
+
       const ACTIVE_THINKING_TEXT_RE = /(?:正在深入思考|深入思考中|正在思考|思考中|正在推理|正在分析|Deep\s*Think(?:ing)?\s*(?:\.\.\.|…)?$|Thinking\s*(?:\.\.\.|…)|^Thinking$|Reasoning\s*(?:\.\.\.|…))/i;
       const DONE_THINKING_TEXT_RE = /(?:思考完毕|思考完成|显示思路|隐藏思路|Show\s+thinking|Hide\s+thinking|Thought\s+for\s+)/i;
 
-      // 1) 遍历全部 spark-thinking-steps / .thinking-header（避免单条回复内前段 .done 遮蔽后段正在深入思考）
       const allSparkHeaders = Array.from(last.querySelectorAll('spark-thinking-steps .thinking-header, .spark-thinking-container .thinking-header'));
       const allSparkSteps = Array.from(last.querySelectorAll('spark-thinking-steps, .spark-thinking-container'));
       let anySparkActive = false;
       let latestHeaderText = '';
 
-      const hasCompleteFooterForThink = !!last.querySelector('.response-footer.complete');
       for (const hdr of allSparkHeaders) {
         const txt = ((hdr.getAttribute('aria-label') || '') + ' ' + (hdr.innerText || '')).replace(/\s+/g, ' ').trim();
         if (txt) latestHeaderText = txt;
         const markedDone = hdr.classList.contains('done') || DONE_THINKING_TEXT_RE.test(txt);
         const saysActive = ACTIVE_THINKING_TEXT_RE.test(txt) && !DONE_THINKING_TEXT_RE.test(txt);
-        if (saysActive || (!markedDone && !hasCompleteFooterForThink && !hasGoalFooter && isElementVisible(hdr))) {
+        if (!hasCompleteResponseFooter && (saysActive || (!markedDone && !hasGoalFooter && isElementVisible(hdr)))) {
           anySparkActive = true;
           if (txt) thinkingHeaderText = txt;
         }
@@ -2550,52 +2620,45 @@
       if (!thinkingHeaderText && latestHeaderText) {
         thinkingHeaderText = latestHeaderText;
       }
-      // v1.9 移除无 .thinking-header 时将已折叠 <spark-thinking-steps> 误判为正在思考的兜底（实机确认工具确认后折叠态无 header 也不在思考）
 
-      const hasCompleteResponseFooterEarly = !!last.querySelector('.response-footer.complete');
-      // 2) 检查思考动画点与处理中容器（兼容 Task Mode 与普通 Chat Deep Think）
-      const hasVisibleThinkingDots = Array.from(last.querySelectorAll('.thinking-dots-animation, thinking-dots-animation')).some(
-        (el) => isElementVisible(el)
-      );
-      // v1.6 移除宽泛的 .processing-state-visible（思考完毕弹出确认卡时它仍残留，会导致等确认误显示 🧠）
-      const hasProcessingVisible = false;
+      // 排除位于 <remy-subagents-status-row> 内部的雪花动画点（子智能体运行态由 runningSubagentCount 单独精确追踪）
+      const hasVisibleThinkingDots = !hasCompleteResponseFooter && Array.from(
+        last.querySelectorAll('.thinking-dots-animation, thinking-dots-animation')
+      ).some((el) => !(typeof el.closest === 'function' && el.closest('remy-subagents-status-row')) && isElementVisible(el));
 
-      // 3) 检查普通 Chat / Deep Think 的 <model-thoughts> 组件
       let modelThoughtsActive = false;
       const modelThoughtsEls = Array.from(last.querySelectorAll('model-thoughts, [data-test-id*="thought"]'));
       for (const mt of modelThoughtsEls) {
         const mtHeader = mt.querySelector('.thoughts-header-button, .thoughts-header, button, [role="button"]');
         const mtText = ((mtHeader?.getAttribute('aria-label') || '') + ' ' + (mtHeader?.innerText || '')).replace(/\s+/g, ' ').trim();
-        const mtSpinner = mt.querySelector('mat-progress-spinner, mat-spinner, mat-progress-bar, .thinking-dots-animation, thinking-dots-animation, [aria-busy="true"]');
-        const mtMarkedDone = !!(mt.classList.contains('done') || (mtHeader && mtHeader.classList.contains('done')) || DONE_THINKING_TEXT_RE.test(mtText));
-        const mtSaysActive = ACTIVE_THINKING_TEXT_RE.test(mtText) && !DONE_THINKING_TEXT_RE.test(mtText);
-        if (mtSaysActive || (mtSpinner && isElementVisible(mtSpinner)) || (!mtMarkedDone && mtText && !DONE_THINKING_TEXT_RE.test(mtText) && /思考|think|reason/i.test(mtText))) {
+        const mtSpinner = mt.querySelector('mat-progress-spinner, mat-spinner, mat-progress-bar, .thinking-dots-animation, thinking-dots-animation');
+        const mtMarkedDone = !!(hasCompleteResponseFooter || mt.classList.contains('done') || (mtHeader && mtHeader.classList.contains('done')) || DONE_THINKING_TEXT_RE.test(mtText));
+        const mtSaysActive = !hasCompleteResponseFooter && ACTIVE_THINKING_TEXT_RE.test(mtText) && !DONE_THINKING_TEXT_RE.test(mtText);
+        if (mtSaysActive || (!hasCompleteResponseFooter && mtSpinner && isElementVisible(mtSpinner)) || (!mtMarkedDone && mtText && !DONE_THINKING_TEXT_RE.test(mtText) && /思考|think|reason/i.test(mtText))) {
           modelThoughtsActive = true;
           if (mtText) thinkingHeaderText = mtText;
         }
       }
 
-      if (allSparkSteps.length > 0 || modelThoughtsEls.length > 0 || hasVisibleThinkingDots || hasProcessingVisible) {
-        thinkingIsActive = anySparkActive || modelThoughtsActive || hasVisibleThinkingDots || hasProcessingVisible;
+      if (allSparkSteps.length > 0 || modelThoughtsEls.length > 0 || hasVisibleThinkingDots) {
+        thinkingIsActive = anySparkActive || modelThoughtsActive || hasVisibleThinkingDots;
         thinkingIsDone = !thinkingIsActive;
       }
 
-      hasAnimatedFooter = !!last.querySelector('.response-footer.animated:not(.complete)');
-      const hasCompleteResponseFooter = !!last.querySelector('.response-footer.complete');
-
-      // 注意：.model-response-label-announcer[aria-busy="true"] 为屏幕阅读器节点 (0x0 尺寸)，不可用 isElementVisible 过滤
-      lastAriaBusy =
+      // v1.14: 修复 .hotline-card-live-region[aria-busy="true"] 等常驻无障碍节点导致假活跃：
+      // 1) 移除宽泛兜底 `[aria-busy="true"]`，仅检查 model-response 自身、label-announcer 与 markdown-main-panel
+      // 2) 当本轮已挂载 .response-footer.complete / follow-up 快捷按钮 / goal-footer 且无活跃子智能体时，自动降权后台残留动画类
+      const rawAnimatedFooter = !!last.querySelector('.response-footer.animated:not(.complete)');
+      const rawAriaBusy =
         last.getAttribute('aria-busy') === 'true' ||
-        !!last.querySelector('.model-response-label-announcer[aria-busy="true"], .markdown-main-panel[aria-busy="true"], [aria-busy="true"]');
+        !!last.querySelector('.model-response-label-announcer[aria-busy="true"], .markdown-main-panel[aria-busy="true"]');
+      const hasExplicitDoneDom = (hasCompleteResponseFooter || hasFollowUpWidget || hasGoalFooter) && !hasActiveSubagents && !thinkingIsActive;
+      hasAnimatedFooter = hasExplicitDoneDom ? false : rawAnimatedFooter;
+      lastAriaBusy = hasExplicitDoneDom ? false : rawAriaBusy;
 
       const confirmCards = queryAllWithShallowShadow(last, CARD_ORDINAL_SELECTOR, 4);
       confirmCardCount = confirmCards.length;
 
-      // v1.12: 同步纳入 Swarm remy-subagents-status-row 运行/阻塞态检测
-      const subagentsStatus = parseSubagentsStatusRows(last);
-      const hasActiveSubagents = subagentsStatus.running > 0 || subagentsStatus.blocked > 0;
-
-      // 后台 Tab 未水合的确认卡空占位符 (.attachment-container.action-card / <action-card> 且内部尚无按钮)
       const unhydratedActionCards = queryAllWithShallowShadow(
         last,
         '.attachment-container.action-card.pending, .attachment-container.action-card, action-card',
@@ -2609,9 +2672,34 @@
         Array.from(last.querySelectorAll('p.pending, span.pending')).some((p) =>
           /您确定要继续执行此操作吗|Are you sure you want to continue/i.test(p.innerText || '')
         );
-      hasUnhydratedConfirmCard = unhydratedActionCards.length > 0 || hasConfirmPromptPendingP || subagentsStatus.blocked > 0;
+      hasUnhydratedConfirmCard = unhydratedActionCards.length > 0 || hasConfirmPromptPendingP || blockedSubagentCount > 0;
 
       lastRespIsConfirmOnly = (confirmCardCount > 0 || hasUnhydratedConfirmCard) && pureAnswerText.length < 15 && !hasGoalFooter;
+
+      // v1.14: 识别最后一轮 Gemini 服务端延迟/错误/中断终态文案（排除代码块/长文/Monaco 编辑器内引用防误报）
+      const hasRichMarkdownStructure = !!last.querySelector('message-content pre, message-content code, message-content table, message-content ul, message-content ol, message-content h1, message-content h2, message-content h3, .monaco-editor');
+      const explicitErrorEl = last.querySelector('[data-test-id*="error-message"], .error-message, mat-error, gem-error-banner');
+      const candidateErrText = (pureAnswerText || (explicitErrorEl ? explicitErrorEl.innerText || '' : '') || (!hasRichMarkdownStructure && lastRespText.length <= 220 ? lastRespText : '')).replace(/\s+/g, ' ').trim();
+      if (
+        !hasDeliverableChip &&
+        !hasActiveSubagents &&
+        !lastRespIsConfirmOnly &&
+        (explicitErrorEl || (!hasRichMarkdownStructure && candidateErrText.length > 0 && candidateErrText.length <= 240))
+      ) {
+        if (TERMINAL_DELAY_BANNER_RE.test(candidateErrText)) {
+          hasTerminalError = true;
+          terminalErrorKind = 'DELAY';
+          terminalErrorText = candidateErrText.slice(0, 140);
+        } else if (TERMINAL_INTERRUPTED_BANNER_RE.test(candidateErrText)) {
+          hasTerminalError = true;
+          terminalErrorKind = 'INTERRUPTED';
+          terminalErrorText = candidateErrText.slice(0, 140);
+        } else if (TERMINAL_ERROR_BANNER_RE.test(candidateErrText)) {
+          hasTerminalError = true;
+          terminalErrorKind = 'ERROR';
+          terminalErrorText = candidateErrText.slice(0, 140);
+        }
+      }
 
       const pendingBtn = findConfirmButtons()[0]?.btn || null;
       const activeSpinner =
@@ -2629,7 +2717,8 @@
       );
 
       hasCompletedFooter =
-        (hasCompleteResponseFooter || hasGoalFooter || !!last.querySelector('message-actions:not(.hide-action-bar)')) &&
+        (hasCompleteResponseFooter || hasFollowUpWidget || hasGoalFooter || hasActionToolbar) &&
+        !hasTerminalError &&
         !hasAnimatedFooter &&
         !thinkingIsActive &&
         !lastAriaBusy &&
@@ -2638,18 +2727,23 @@
         !hasActiveSubagents;
     }
 
+    // v1.14: contentHash 仅锚定语义正文长度与纯正文哈希（不拼入 lastRespText 尾部动态相对时间，消除每 60s 刷新 msSinceContentChange 的假活跃）
     const contentHash =
       responses.length +
       ':' +
-      pureAnswerText.length +
+      queries.length +
       ':' +
-      lastRespText.length +
+      pureAnswerText.length +
       ':' +
       confirmCardCount +
       ':' +
-      (hasGoalFooter ? 'G1' : 'G0') +
+      runningSubagentCount +
       ':' +
-      hashString(pureAnswerText.slice(0, 300) + '|' + lastRespText.slice(-400));
+      (hasGoalFooter || hasCompleteResponseFooter || hasFollowUpWidget ? 'F1' : 'F0') +
+      ':' +
+      (hasTerminalError ? 'E1' : 'E0') +
+      ':' +
+      hashString(pureAnswerText.slice(0, 320) + '|' + pureAnswerText.slice(-320));
 
     if (contentHash !== lastObservedContentHash) {
       lastObservedContentHash = contentHash;
@@ -2669,6 +2763,9 @@
       pureAnswerLength: pureAnswerText.length,
       contentHash,
       hasCompletedFooter,
+      hasCompleteResponseFooter,
+      hasFollowUpWidget,
+      hasActionToolbar,
       hasGoalFooter,
       goalFooterText: goalFooterText.slice(0, 120),
       hasDeliverableChip,
@@ -2681,6 +2778,12 @@
       hasUnhydratedConfirmCard,
       lastRespIsConfirmOnly,
       hasPendingRequestNode,
+      runningSubagentCount,
+      blockedSubagentCount,
+      hasActiveSubagents: runningSubagentCount > 0 || blockedSubagentCount > 0,
+      hasTerminalError,
+      terminalErrorKind,
+      terminalErrorText,
       sidebarBadgeState,
       planPillState: planPill.state,
       planPillText: planPill.text,
@@ -2711,16 +2814,37 @@
     );
   }
 
+  function hasExplicitFinalizedDomMarkers(snap) {
+    if (!snap || snap.responseCount === 0 || snap.hasTerminalError) return false;
+    if (snap.queryCount > snap.responseCount) return false;
+    if (snap.hasPendingRequestNode || snap.thinkingIsActive || snap.hasActiveSubagents) return false;
+    if (snap.hasUnhydratedConfirmCard || snap.lastRespIsConfirmOnly) return false;
+    if (snap.planPillState === 'IN_PROGRESS') return false;
+    const hasSubstantiveBody = snap.pureAnswerLength >= 20 || snap.hasDeliverableChip || snap.hasGoalFooter;
+    if (!hasSubstantiveBody) return false;
+    if (snap.confirmCardCount > 0 && !snap.hasGoalFooter && !snap.hasFollowUpWidget && snap.pureAnswerLength < 120) {
+      return false;
+    }
+    return !!(
+      snap.hasGoalFooter ||
+      snap.hasFollowUpWidget ||
+      snap.hasCompleteResponseFooter ||
+      (snap.planPillState === 'DONE' && snap.hasActionToolbar)
+    );
+  }
+
   function detectRunningSignals(precomputedSnap = null) {
     const snap = precomputedSnap || inspectConversationContent();
     const signals = [];
 
+    let hasStopBtn = false;
     const stopBtns = document.querySelectorAll(
       'button[aria-label="停止回答"], button[aria-label="停止生成"], button[aria-label="Stop response"], button[aria-label="Stop generating"], button.stop, input-area-v2 button[jslog^="188689;"]'
     );
     for (const b of stopBtns) {
       if (!b.disabled && b.getAttribute('aria-disabled') !== 'true' && isElementVisible(b)) {
         signals.push('stop-button');
+        hasStopBtn = true;
         break;
       }
     }
@@ -2735,42 +2859,62 @@
       signals.push('awaiting-next-response');
     }
 
-    if (snap.lastAriaBusy) {
-      signals.push('aria-busy');
+    if (snap.runningSubagentCount > 0) {
+      signals.push('subagents-running');
+    }
+    if (snap.blockedSubagentCount > 0) {
+      signals.push('subagents-blocked');
     }
 
-    if (snap.thinkingIsActive) {
-      signals.push('thinking-active');
-    }
-
-    if (snap.hasAnimatedFooter) {
-      signals.push('response-footer-animated');
-    }
-
-    if (!snap.hasGoalFooter) {
-      const responses = document.querySelectorAll('model-response');
-      const lastResp = responses.length > 0 ? responses[responses.length - 1] : null;
-      if (lastResp && !lastResp.querySelector('.response-footer.complete')) {
-        const animEls = lastResp.querySelectorAll(
-          'chat-loading-animation, mat-progress-bar, mat-spinner, mat-progress-spinner'
-        );
-        for (const el of animEls) {
-          if (isElementVisible(el) && (el.children.length > 0 || (el.shadowRoot && el.shadowRoot.children.length > 0))) {
-            signals.push(el.tagName.toLowerCase());
-            break;
-          }
-        }
-      }
+    const pendingConfirmBtns = findConfirmButtons();
+    if (pendingConfirmBtns.length > 0) {
+      signals.push('pending-confirm');
     }
 
     if (snap.hasUnhydratedConfirmCard) {
       signals.push('unhydrated-confirm-card');
     }
 
-    if (snap.sidebarBadgeState === 'IN_PROGRESS') {
-      signals.push('sidebar-in-progress');
-    } else if (isSidebarWaitingForToolConfirm(snap)) {
-      signals.push('sidebar-needs-input');
+    if (snap.thinkingIsActive) {
+      signals.push('thinking-active');
+    }
+
+    // v1.14: 若本轮已出现终态错误提示或显式定稿完成标记（且无任何硬活跃信号/刚点确认极短窗），穿透陈旧的 sidebar-in-progress / aria-busy / response-footer-animated
+    const postClickGuardMs = (snap.hasFollowUpWidget || snap.hasGoalFooter) ? 6000 : 18000;
+    const recentlyClickedConfirm = Date.now() - lastClickTs < postClickGuardMs;
+    const canPenetrateStaleSignals =
+      !hasStopBtn &&
+      signals.length === 0 &&
+      !recentlyClickedConfirm &&
+      (snap.hasTerminalError || hasExplicitFinalizedDomMarkers(snap));
+
+    if (!canPenetrateStaleSignals) {
+      if (snap.lastAriaBusy) {
+        signals.push('aria-busy');
+      }
+      if (snap.hasAnimatedFooter) {
+        signals.push('response-footer-animated');
+      }
+      if (!snap.hasGoalFooter && !snap.hasCompleteResponseFooter) {
+        const responses = document.querySelectorAll('model-response');
+        const lastResp = responses.length > 0 ? responses[responses.length - 1] : null;
+        if (lastResp) {
+          const animEls = lastResp.querySelectorAll(
+            'chat-loading-animation, mat-progress-bar, mat-spinner, mat-progress-spinner'
+          );
+          for (const el of animEls) {
+            if (isElementVisible(el) && (el.children.length > 0 || (el.shadowRoot && el.shadowRoot.children.length > 0))) {
+              signals.push(el.tagName.toLowerCase());
+              break;
+            }
+          }
+        }
+      }
+      if (snap.sidebarBadgeState === 'IN_PROGRESS') {
+        signals.push('sidebar-in-progress');
+      } else if (isSidebarWaitingForToolConfirm(snap)) {
+        signals.push('sidebar-needs-input');
+      }
     }
 
     if (snap.planPillState === 'IN_PROGRESS') {
@@ -2787,28 +2931,24 @@
       signals.push('intermediate-confirm-turn');
     }
 
-    if (findConfirmButtons().length > 0) {
-      signals.push('pending-confirm');
-    }
-
     return signals;
   }
 
   function isTrulyCompletedResponse(snap, signals) {
-    if (!snap || snap.responseCount === 0) return false;
+    if (!snap || snap.responseCount === 0 || snap.hasTerminalError) return false;
     if (signals && signals.length > 0) return false;
     if (snap.hasPendingRequestNode) return false;
     if (snap.thinkingIsActive || !snap.thinkingIsDone) return false;
     if (snap.hasAnimatedFooter || snap.lastAriaBusy) return false;
     if (snap.hasUnhydratedConfirmCard || snap.lastRespIsConfirmOnly) return false;
-    if (snap.hasPendingWidgetInsideLast) return false;
-    if (snap.sidebarBadgeState === 'IN_PROGRESS' || isSidebarWaitingForToolConfirm(snap)) return false;
+    if (snap.hasActiveSubagents || snap.hasPendingWidgetInsideLast) return false;
     if (snap.planPillState === 'IN_PROGRESS') return false;
-    // 必须具备实质性的最终回复正文 (>= 20 字纯正文) 或已生成的交付物卡片 (Canvas / 文件卡片) 或显式任务完成底栏
+    if (!hasExplicitFinalizedDomMarkers(snap) && (snap.sidebarBadgeState === 'IN_PROGRESS' || isSidebarWaitingForToolConfirm(snap))) {
+      return false;
+    }
     if (snap.pureAnswerLength < 20 && !snap.hasDeliverableChip && !snap.hasGoalFooter) return false;
-    if (!snap.hasCompletedFooter && !snap.hasGoalFooter) return false;
-    // 若最后一条 model-response 内部带有确认卡片，除非同时出现 remy-goal-status-footer 或大段最终总结正文 (>= 120 字)，否则绝不当成最终完成
-    if (snap.confirmCardCount > 0 && !snap.hasGoalFooter && snap.pureAnswerLength < 120) return false;
+    if (!snap.hasCompletedFooter && !snap.hasGoalFooter && !hasExplicitFinalizedDomMarkers(snap)) return false;
+    if (snap.confirmCardCount > 0 && !snap.hasGoalFooter && !snap.hasFollowUpWidget && snap.pureAnswerLength < 120) return false;
     return true;
   }
 
@@ -2903,7 +3043,9 @@
         ? issueTag + 'Gemini 任务已完成'
         : kind === 'NEEDS_HUMAN'
           ? issueTag + 'Gemini 任务需人工接管'
-          : issueTag + 'Gemini 任务疑似长程卡死';
+          : kind === 'ERROR'
+            ? issueTag + 'Gemini 请求异常或延迟中断'
+            : issueTag + 'Gemini 任务疑似长程卡死';
 
     const summaryBody =
       kind === 'COMPLETED'
@@ -3261,7 +3403,7 @@
       if (traceState.phaseKey === 'THINKING') {
         traceState.thinkingMs += rawDelta;
         traceState.runningMs += rawDelta;
-      } else if (traceState.phaseKey === 'RUNNING') {
+      } else if (traceState.phaseKey === 'RUNNING' || traceState.phaseKey === 'QUIET_WAIT') {
         traceState.runningMs += rawDelta;
       } else if (traceState.phaseKey === 'NEEDS_HUMAN') {
         traceState.waitingHumanMs += rawDelta;
@@ -3274,8 +3416,10 @@
       const PHASE_LABELS = {
         THINKING: '🧠 深入思考',
         RUNNING: '🟢 运行/输出',
+        QUIET_WAIT: '🟡 静默等待',
         NEEDS_HUMAN: '🔴 需人工接管',
         STALLED: '🟠 疑似卡死',
+        ERROR: '⚠️ 异常/中断',
         COMPLETED: '✅ 已完成',
         PAUSED: '⏸️ 已暂停',
         IDLE: '⚪ 空闲待命',
@@ -3842,8 +3986,10 @@
     const STATUS_NAMES = {
       THINKING: '🧠 深入思考中',
       RUNNING: '🟢 运行中',
+      QUIET_WAIT: '🟡 静默等待',
       NEEDS_HUMAN: '🔴 需人工接管',
       STALLED: '🟠 疑似卡死',
+      ERROR: '⚠️ 异常/中断',
       COMPLETED: '✅ 已完成',
       PAUSED: '⏸️ 已暂停',
       IDLE: '⚪ 待命',
@@ -4025,18 +4171,22 @@
   const TAB_STATUS_PREFIXES = {
     THINKING: '🧠 ',
     RUNNING: '🟢 ',
+    QUIET_WAIT: '🟡 ',
     NEEDS_HUMAN: '🔴 ',
     STALLED: '🟠 ',
+    ERROR: '⚠️ ',
     COMPLETED: '✅ ',
     PAUSED: '⏸️ ',
     IDLE: '',
   };
-  const TAB_PREFIX_STRIP_RE = /^(?:(?:🧠|🟢|🔴|🟠|✅|⏸️)\s*)+/u;
+  const TAB_PREFIX_STRIP_RE = /^(?:(?:🧠|🟢|🟡|🔴|🟠|⚠️|✅|⏸️)\s*)+/u;
   const TAB_FAVICON_COLORS = {
     THINKING: '#8b5cf6',
     RUNNING: '#22c55e',
+    QUIET_WAIT: '#eab308',
     NEEDS_HUMAN: '#ef4444',
     STALLED: '#f59e0b',
+    ERROR: '#dc2626',
     COMPLETED: '#10b981',
     PAUSED: '#9ca3af',
   };
@@ -4070,15 +4220,27 @@
   function getEffectiveTabStatusKey() {
     if (!state.enabled) return 'PAUSED';
     const lbl = watchState.statusLabel || 'IDLE';
-    if (
-      lbl === 'RUNNING' &&
-      Array.isArray(watchState.runningSignals) &&
-      watchState.runningSignals.includes('thinking-active') &&
-      !watchState.runningSignals.includes('pending-confirm') &&
-      !watchState.runningSignals.includes('unhydrated-confirm-card') &&
-      !watchState.runningSignals.includes('sidebar-needs-input')
-    ) {
-      return 'THINKING';
+    if (lbl === 'RUNNING') {
+      const sigs = Array.isArray(watchState.runningSignals) ? watchState.runningSignals : [];
+      const hasStop = sigs.includes('stop-button');
+      const quietMs = Math.max(0, Date.now() - (lastContentChangeTs || pageBootAt));
+      const stallLimitMs = Math.max(120, Number(state.stepRecoveryConfig?.timeoutSec) || DEFAULT_STEP_STALL_TIMEOUT_SEC) * 1000;
+      if (
+        sigs.includes('thinking-active') &&
+        (hasStop || quietMs < QUIET_WAIT_THRESHOLD_MS) &&
+        !sigs.includes('pending-confirm') &&
+        !sigs.includes('unhydrated-confirm-card') &&
+        !sigs.includes('sidebar-needs-input')
+      ) {
+        return 'THINKING';
+      }
+      if (!hasStop && !sigs.includes('pending-confirm') && quietMs >= stallLimitMs) {
+        return 'STALLED';
+      }
+      if (!hasStop && quietMs >= QUIET_WAIT_THRESHOLD_MS) {
+        return 'QUIET_WAIT';
+      }
+      return 'RUNNING';
     }
     return Object.prototype.hasOwnProperty.call(TAB_STATUS_PREFIXES, lbl) ? lbl : 'IDLE';
   }
@@ -4466,8 +4628,8 @@
       snap.queryCount,
       snap.responseCount,
       snap.pureAnswerLength,
-      hashString((snap.pureAnswerSnippet || '') + '|' + (snap.thinkingHeaderText || '')),
-      snap.planPillText || '',
+      snap.runningSubagentCount || 0,
+      hashString(snap.pureAnswerSnippet || ''),
       watchState.totalClickedInRun,
     ].join(':');
   }
@@ -4493,11 +4655,18 @@
         cancelPendingStepRecoveryTimers('pathname-mismatch');
         return;
       }
-      // 严守恢复次数上限（防止跨阶段超限）
+      // 严守恢复次数上限（防止跨阶段超限，耗尽后直接标记 STALLED 并停止后台盲刷）
       if (stepRecoveryState.recoveryCount >= MAX_STEP_RECOVERIES_PER_RUN) {
         stepRecoveryState.phase = 'NONE';
         stepRecoveryState.lastOutcome = 'aborted-max-recoveries';
         saveStepRecoverySession();
+        watchState.statusLabel = 'STALLED';
+        watchState.active = false;
+        clearRefreshTimer();
+        saveWatchSession(targetPath, watchState);
+        emitLowNoiseNotification('STALLED', snap, '单步超时自愈已达上限 (' + MAX_STEP_RECOVERIES_PER_RUN + ' 次)');
+        updateGlobalTabRegistry('STALLED', snap);
+        renderBadgeText();
         return;
       }
       // 等待刷新后至少 12s 且会话 DOM 真正水合完成
@@ -4772,9 +4941,41 @@
     if (effectiveKey === 'NEEDS_HUMAN') {
       badgeTextNode.textContent = modePrefix + issuePrefix + '🔴 需人工接管 · 已点 ' + watchState.totalClickedInRun;
       badgeRoot.style.backgroundColor = 'rgba(180, 40, 35, 0.9)';
+    } else if (effectiveKey === 'ERROR') {
+      const errLabel =
+        watchState.terminalErrorKind === 'DELAY'
+          ? '⚠️ 响应延迟中断'
+          : watchState.terminalErrorKind === 'INTERRUPTED'
+            ? '⚠️ 响应已中断'
+            : '⚠️ 请求异常中断';
+      badgeTextNode.textContent = modePrefix + issuePrefix + errLabel + ' · 点' + watchState.totalClickedInRun;
+      badgeRoot.style.backgroundColor = 'rgba(185, 28, 28, 0.92)';
     } else if (effectiveKey === 'STALLED') {
-      badgeTextNode.textContent = modePrefix + issuePrefix + '🟠 疑似卡死 · 已刷 ' + watchState.refreshCount;
-      badgeRoot.style.backgroundColor = 'rgba(165, 95, 15, 0.9)';
+      const traceSnap = computeTraceStatsSnapshot();
+      badgeTextNode.textContent =
+        modePrefix +
+        issuePrefix +
+        '🟠 疑似卡死 · 静默 ' +
+        traceSnap.quietText +
+        ' · 刷' +
+        watchState.refreshCount;
+      badgeRoot.style.backgroundColor = 'rgba(180, 83, 9, 0.92)';
+      renderTracePanel(traceSnap);
+      return;
+    } else if (effectiveKey === 'QUIET_WAIT') {
+      const traceSnap = computeTraceStatsSnapshot();
+      badgeTextNode.textContent =
+        modePrefix +
+        issuePrefix +
+        '🟡 静默等待 ' +
+        traceSnap.totalElapsedText +
+        ' · 等 ' +
+        traceSnap.quietText +
+        ' · 点' +
+        watchState.totalClickedInRun;
+      badgeRoot.style.backgroundColor = 'rgba(161, 98, 7, 0.88)';
+      renderTracePanel(traceSnap);
+      return;
     } else if (effectiveKey === 'THINKING' || effectiveKey === 'RUNNING') {
       const isThinkingNow = effectiveKey === 'THINKING';
       const traceSnap = computeTraceStatsSnapshot();
@@ -4814,12 +5015,14 @@
     pathname: currentPath,
     isConversationPage: isConversationPage(currentPath),
     isHydrated: false,
-    statusLabel: restored.active ? 'RUNNING' : 'IDLE',
+    statusLabel: restored.completedLatch?.statusLabel || restored.statusLabel || (restored.active ? 'RUNNING' : 'IDLE'),
+    terminalErrorKind: restored.completedLatch?.terminalErrorKind || '',
+    completedLatch: restored.completedLatch || null,
     detectedIssue: '',
     isTaskRunning: false,
     runningSignals: [],
     humanBlockers: [],
-    active: restored.active,
+    active: restored.completedLatch ? false : restored.active,
     hadSubstantiveRun: restored.hadSubstantiveRun,
     step: restored.step,
     refreshCount: restored.refreshCount,
@@ -4912,7 +5115,7 @@
       return;
     }
 
-    if (!watchState.isTaskRunning && isTrulyCompletedResponse(snap, signals)) {
+    if (snap.hasTerminalError || watchState.completedLatch || (!watchState.isTaskRunning && isTrulyCompletedResponse(snap, signals))) {
       clearRefreshTimer();
       return;
     }
@@ -4960,16 +5163,19 @@
       return;
     }
 
-    // 减抖动核心 3：真卡死封顶判断（若侧边栏仍显示服务端 IN_PROGRESS 或 NEEDS_INPUT，说明后台仍在跑或等待水合，不误判为真卡死）
-    const serverExplicitlyActive = snap.sidebarBadgeState === 'IN_PROGRESS' || snap.sidebarBadgeState === 'NEEDS_INPUT';
-    if (watchState.lastRefreshContentHash && watchState.lastRefreshContentHash === snap.contentHash && !serverExplicitlyActive) {
+    // v1.14 减抖动核心 3：真卡死封顶判断——不再因陈旧 sidebar-in-progress 无限清零 unchangedRefreshStreak！
+    // 若存在侧边栏活跃标记且有真实 stop 按钮，允许最多 maxStallRefreshes + 1 次无变化刷新；否则严格按 maxStallRefreshes 封顶停刷
+    const serverExplicitlyActive = (snap.sidebarBadgeState === 'IN_PROGRESS' || snap.sidebarBadgeState === 'NEEDS_INPUT') && signals.includes('stop-button');
+    if (watchState.lastRefreshContentHash && watchState.lastRefreshContentHash === snap.contentHash) {
       watchState.unchangedRefreshStreak += 1;
     } else {
       watchState.unchangedRefreshStreak = 0;
     }
     watchState.lastRefreshContentHash = snap.contentHash;
 
-    if (watchState.unchangedRefreshStreak >= (state.refreshConfig.maxStallRefreshes || 3)) {
+    const baseMaxStall = state.refreshConfig.maxStallRefreshes || 3;
+    const effectiveMaxStall = serverExplicitlyActive ? baseMaxStall + 1 : baseMaxStall;
+    if (watchState.unchangedRefreshStreak >= effectiveMaxStall) {
       watchState.statusLabel = 'STALLED';
       watchState.active = false;
       clearRefreshTimer();
@@ -5029,8 +5235,10 @@
     watchState.pathname = newPath;
     watchState.isConversationPage = isConversationPage(newPath);
     watchState.isLeaderTab = acquireOrCheckLeader(newPath);
-    watchState.statusLabel = s.active ? 'RUNNING' : 'IDLE';
-    watchState.active = s.active;
+    watchState.completedLatch = s.completedLatch || null;
+    watchState.terminalErrorKind = s.completedLatch?.terminalErrorKind || '';
+    watchState.statusLabel = s.completedLatch?.statusLabel || s.statusLabel || (s.active ? 'RUNNING' : 'IDLE');
+    watchState.active = s.completedLatch ? false : s.active;
     watchState.hadSubstantiveRun = s.hadSubstantiveRun;
     watchState.step = s.step;
     watchState.refreshCount = s.refreshCount;
@@ -5150,22 +5358,98 @@
       unhydratedConfirmSinceTs = 0;
     }
 
-    if (snap.sidebarBadgeState === 'IN_PROGRESS' || snap.sidebarBadgeState === 'NEEDS_INPUT') {
-      sawServerActiveForCurrentConv = true;
-      remoteDoneConfirmStreak = 0;
-    }
-
     const hasHardActiveLocalSignal =
       signals.includes('stop-button') ||
       signals.includes('pending-request') ||
       signals.includes('pending-confirm') ||
       signals.includes('unhydrated-confirm-card') ||
+      signals.includes('subagents-running') ||
+      signals.includes('subagents-blocked') ||
       signals.includes('awaiting-first-response') ||
       signals.includes('awaiting-next-response');
 
-    // v1.8 后台 Tab 实时完结感知（加固版）：存在本地活跃停止按钮或待点确认卡时，绝不因过期的侧边栏快照提前翻绿！
+    // ==================== v1.14 终态迟滞锁 (Completion / Error Latch) —— 彻底消除 60s 后台心跳 RUNNING <-> COMPLETED 假跳变 ====================
+    if (watchState.completedLatch) {
+      const latch = watchState.completedLatch;
+      const shouldUnlock =
+        hasHardActiveLocalSignal ||
+        (snap.thinkingIsActive && !snap.hasCompleteResponseFooter) ||
+        snap.queryCount > (latch.queryCount || 0) ||
+        snap.responseCount > (latch.responseCount || 0) ||
+        snap.pureAnswerLength > (latch.pureAnswerLength || 0) + 24 ||
+        (lastTrustedUserSubmitTs > (latch.latchedAt || 0));
+      if (shouldUnlock) {
+        watchState.completedLatch = null;
+        watchState.terminalErrorKind = '';
+      } else {
+        watchState.active = false;
+        watchState.isTaskRunning = false;
+        watchState.runningSignals = [];
+        watchState.statusLabel = latch.statusLabel || 'COMPLETED';
+        watchState.terminalErrorKind = latch.terminalErrorKind || '';
+        idleSinceTs = 0;
+        clearRefreshTimer();
+        renderBadgeText();
+        return;
+      }
+    }
+
+    const commitTerminalLatch = (finalStatus, reason = '', errKind = '') => {
+      const prevStatus = watchState.statusLabel;
+      const didRun = watchState.hadSubstantiveRun || watchState.active || sawServerActiveForCurrentConv;
+      watchState.active = false;
+      watchState.hadSubstantiveRun = false;
+      sawServerActiveForCurrentConv = false;
+      remoteDoneConfirmStreak = 0;
+      watchState.step = 0;
+      watchState.unchangedRefreshStreak = 0;
+      watchState.statusLabel = finalStatus;
+      watchState.terminalErrorKind = errKind;
+      watchState.runningSignals = [];
+      watchState.isTaskRunning = false;
+      watchState.completedLatch = {
+        statusLabel: finalStatus,
+        terminalErrorKind: errKind,
+        queryCount: snap.queryCount,
+        responseCount: snap.responseCount,
+        pureAnswerLength: snap.pureAnswerLength,
+        contentHash: snap.contentHash,
+        latchedAt: now,
+      };
+      idleSinceTs = 0;
+      clearRefreshTimer();
+      cancelPendingStepRecoveryTimers('terminal-' + finalStatus.toLowerCase());
+      stopScrollLoop(true);
+      if (prevStatus !== finalStatus && reason) {
+        recordTraceEvent(
+          finalStatus === 'ERROR' ? 'error-stop' : 'complete',
+          finalStatus === 'ERROR' ? '⚠️ 检测到服务端异常/延迟中断' : '✅ 任务定稿完成',
+          reason
+        );
+      }
+      saveWatchSession(currentPath, watchState);
+      updateGlobalTabRegistry(finalStatus, snap);
+      if (didRun || finalStatus === 'ERROR') {
+        emitLowNoiseNotification(finalStatus, snap, reason || snap.terminalErrorText || '');
+      }
+      renderBadgeText();
+    };
+
+    // ==================== v1.14 终态错误 / 延迟中断优先识别 (Bug 2: 如 "Gemini encountered a delay while processing the request.") ====================
+    if (snap.hasTerminalError && !hasHardActiveLocalSignal && !snap.thinkingIsActive) {
+      commitTerminalLatch('ERROR', snap.terminalErrorText || snap.terminalErrorKind, snap.terminalErrorKind);
+      return;
+    }
+
+    const explicitFinalizedDom = hasExplicitFinalizedDomMarkers(snap);
+    if (!explicitFinalizedDom && (snap.sidebarBadgeState === 'IN_PROGRESS' || snap.sidebarBadgeState === 'NEEDS_INPUT')) {
+      sawServerActiveForCurrentConv = true;
+      remoteDoneConfirmStreak = 0;
+    }
+
     const sidebarIndicatesUnreadDone =
       !hasHardActiveLocalSignal &&
+      !snap.thinkingIsActive &&
       snap.sidebarBadgeState === 'UNREAD_DONE' &&
       (watchState.active || watchState.hadSubstantiveRun || sawServerActiveForCurrentConv || snap.pureAnswerLength >= 80);
 
@@ -5188,52 +5472,33 @@
       watchState.__lastDoneStreakTs = 0;
     }
 
-    // v1.8 后台僵尸动画穿透判定：仅限后台隐藏 Tab、无停止按钮、无未完成计划条 (planPillState !== 'IN_PROGRESS')、
-    // 侧边栏明确已变为 TASK_ITEM/UNREAD_DONE（或已有完成底栏）、正文 >=80 字且静默 >=15s
-    const onlyStaleBgAnimSignals =
-      document.hidden &&
+    // v1.14 前后台通用残留信号穿透：无硬活跃信号、正文与显式完成组件 (.response-footer.complete / FollowUp 按钮 / 完成底栏) 已就绪，
+    // 即使残留 aria-busy / response-footer-animated / sidebar-in-progress 也直接定稿（消除前台/后台假运行与无限刷新）
+    const onlyStaleSignalsRemain =
       !hasHardActiveLocalSignal &&
-      signals.length > 0 &&
-      signals.every((s) => s === 'aria-busy' || s === 'response-footer-animated') &&
       !snap.thinkingIsActive &&
       !snap.hasPendingRequestNode &&
       !snap.hasUnhydratedConfirmCard &&
+      !snap.hasActiveSubagents &&
       snap.planPillState !== 'IN_PROGRESS' &&
-      (snap.sidebarBadgeState === 'TASK_ITEM' || snap.sidebarBadgeState === 'UNREAD_DONE' || snap.hasCompletedFooter || snap.hasGoalFooter) &&
-      snap.pureAnswerLength >= 80 &&
-      snap.msSinceContentChange >= 15000;
+      signals.length > 0 &&
+      signals.every((s) => s === 'aria-busy' || s === 'response-footer-animated' || s === 'sidebar-in-progress') &&
+      explicitFinalizedDom &&
+      snap.msSinceContentChange >= 8000 &&
+      now - lastClickTs >= 12000;
 
-    if (sidebarIndicatesUnreadDone || (sidebarTransitionedToDoneInBg && remoteDoneConfirmStreak >= 2) || onlyStaleBgAnimSignals) {
+    if (sidebarIndicatesUnreadDone || (sidebarTransitionedToDoneInBg && remoteDoneConfirmStreak >= 2) || onlyStaleSignalsRemain) {
       const reason = sidebarIndicatesUnreadDone
         ? '侧边栏未读完成信号 (UNREAD_DONE)'
-        : onlyStaleBgAnimSignals
-          ? '正文已定稿且无活跃信号 (穿透后台残留动画)'
+        : onlyStaleSignalsRemain
+          ? '正文已定稿且出现完成标记 (穿透陈旧动画/侧栏信号)'
           : '前台侧边栏同步完成 (TASK_ITEM)';
-      const didRun = watchState.hadSubstantiveRun || watchState.active || sawServerActiveForCurrentConv;
-      watchState.active = false;
-      watchState.hadSubstantiveRun = false;
-      sawServerActiveForCurrentConv = false;
-      remoteDoneConfirmStreak = 0;
-      watchState.step = 0;
-      watchState.unchangedRefreshStreak = 0;
-      watchState.statusLabel = 'COMPLETED';
-      watchState.runningSignals = [];
-      watchState.isTaskRunning = false;
-      idleSinceTs = 0;
-      clearRefreshTimer();
-      recordTraceEvent('bg-complete', '✅ 后台实时感知任务完成', reason);
-      stopScrollLoop(true);
-      saveWatchSession(currentPath, watchState);
-      updateGlobalTabRegistry('COMPLETED', snap);
-      if (didRun) {
-        emitLowNoiseNotification('COMPLETED', snap, reason);
-      }
-      renderBadgeText();
+      commitTerminalLatch('COMPLETED', reason);
       return;
     }
 
     if (watchState.isTaskRunning) {
-      const wasCompletedOrIdle = !watchState.active || watchState.statusLabel === 'COMPLETED' || watchState.statusLabel === 'IDLE';
+      const wasCompletedOrIdle = !watchState.active || watchState.statusLabel === 'COMPLETED' || watchState.statusLabel === 'ERROR' || watchState.statusLabel === 'IDLE';
       idleSinceTs = 0;
       watchState.statusLabel = 'RUNNING';
       if (!watchState.active) {
@@ -5249,7 +5514,7 @@
         maybeAutoFollowLatest('running-progress', false);
       }
       saveWatchSession(currentPath, watchState);
-      updateGlobalTabRegistry('RUNNING', snap);
+      updateGlobalTabRegistry(getEffectiveTabStatusKey(), snap);
 
       evaluateStepStallRecovery(snap, signals);
       if (state.autoRefresh && watchState.isLeaderTab && stepRecoveryState.phase === 'NONE') {
@@ -5267,9 +5532,27 @@
       evaluateStepStallRecovery(snap, signals);
     }
 
+    // 若页面刚打开即是已定稿历史完成页（即便 watchState.active 为 false），遇到显式定稿完成态也自动上锁防止后台残留信号唤醒假运行
+    if (!watchState.active && explicitFinalizedDom && isTrulyCompletedResponse(snap, signals)) {
+      watchState.completedLatch = {
+        statusLabel: 'COMPLETED',
+        terminalErrorKind: '',
+        queryCount: snap.queryCount,
+        responseCount: snap.responseCount,
+        pureAnswerLength: snap.pureAnswerLength,
+        contentHash: snap.contentHash,
+        latchedAt: now,
+      };
+      watchState.statusLabel = 'COMPLETED';
+      clearRefreshTimer();
+      saveWatchSession(currentPath, watchState);
+      renderBadgeText();
+      return;
+    }
+
     if (watchState.active) {
       const bootElapsed = now - pageBootAt;
-      if (bootElapsed < LOAD_GRACE_MS) {
+      if (!explicitFinalizedDom && bootElapsed < LOAD_GRACE_MS) {
         if (state.autoRefresh && watchState.isLeaderTab) scheduleExponentialRefresh();
         renderBadgeText();
         return;
@@ -5282,45 +5565,61 @@
 
       const trulyCompleted = isTrulyCompletedResponse(snap, signals);
 
-      // 若刚刚点击过确认按钮 (< 45s)、内容仍在变化 (< 25s)、或尚未满足真完成门禁（例如停留在中间确认轮或仅思考步骤），严禁触发 COMPLETED，继续维持后台刷新盯梢
+      // v1.14 快速定稿通道：若已有显式完成组件 (.response-footer.complete / FollowUp 按钮 / goal-footer) 且无任何活跃信号，
+      // 仅需短护栏（点确认后 8s–18s + 稳定 3.5s）即切换 COMPLETED，不再白等 35s–75s
+      const minPostClickGuard = explicitFinalizedDom ? ((snap.hasFollowUpWidget || snap.hasGoalFooter) ? 6000 : 15000) : POST_CLICK_DONE_GUARD_MS;
+      const minQuietForDone = explicitFinalizedDom ? DONE_EXPLICIT_FAST_MS : CONTENT_QUIET_FOR_DONE_MS;
+
       if (
-        now - lastClickTs < POST_CLICK_DONE_GUARD_MS ||
-        snap.msSinceContentChange < CONTENT_QUIET_FOR_DONE_MS ||
+        now - lastClickTs < minPostClickGuard ||
+        snap.msSinceContentChange < minQuietForDone ||
         snap.hasPendingWidgetInsideLast ||
         !trulyCompleted
       ) {
         idleSinceTs = 0;
+        const stallLimitMs = Math.max(120, Number(state.stepRecoveryConfig?.timeoutSec) || DEFAULT_STEP_STALL_TIMEOUT_SEC) * 1000;
+        if (!hasHardActiveLocalSignal && snap.msSinceContentChange >= stallLimitMs && stepRecoveryState.recoveryCount >= MAX_STEP_RECOVERIES_PER_RUN) {
+          watchState.statusLabel = 'STALLED';
+          watchState.active = false;
+          clearRefreshTimer();
+          saveWatchSession(currentPath, watchState);
+          updateGlobalTabRegistry('STALLED', snap);
+          renderBadgeText();
+          return;
+        }
         watchState.statusLabel = 'RUNNING';
-        if (state.autoRefresh && watchState.isLeaderTab) scheduleExponentialRefresh();
-        updateGlobalTabRegistry('RUNNING', snap);
+        if (explicitFinalizedDom && trulyCompleted) {
+          clearRefreshTimer();
+          const waitLeft = Math.max(200, Math.max(minQuietForDone - snap.msSinceContentChange, minPostClickGuard - (now - lastClickTs)) + 120);
+          setTimeout(() => { if (!instanceDisposed) evaluateWatchState(); }, Math.min(waitLeft, 16000));
+        } else if (state.autoRefresh && watchState.isLeaderTab) {
+          scheduleExponentialRefresh();
+        }
+        updateGlobalTabRegistry(getEffectiveTabStatusKey(), snap);
         renderBadgeText();
         return;
       }
 
-      const requiredStableMs =
-        defaultsState.currentConversationMode === 'TASK' && watchState.totalClickedInRun > 0 && !snap.hasGoalFooter
-          ? DONE_STABLE_NO_GOAL_FOOTER_MS
-          : DONE_STABLE_MS;
+      const requiredStableMs = explicitFinalizedDom
+        ? DONE_EXPLICIT_FAST_MS
+        : (defaultsState.currentConversationMode === 'TASK' && watchState.totalClickedInRun > 0 && !snap.hasGoalFooter
+            ? DONE_STABLE_NO_GOAL_FOOTER_MS
+            : DONE_STABLE_MS);
 
+      if (explicitFinalizedDom) {
+        clearRefreshTimer();
+        if (snap.msSinceContentChange >= requiredStableMs) {
+          commitTerminalLatch('COMPLETED', '显式定稿完成');
+          return;
+        }
+      }
       if (idleSinceTs === 0) {
         idleSinceTs = now;
-        if (state.autoRefresh && watchState.isLeaderTab) scheduleExponentialRefresh();
+        if (!explicitFinalizedDom && state.autoRefresh && watchState.isLeaderTab) scheduleExponentialRefresh();
+        setTimeout(() => { if (!instanceDisposed) evaluateWatchState(); }, requiredStableMs + 120);
       } else if (now - idleSinceTs >= requiredStableMs) {
-        const didRun = watchState.hadSubstantiveRun;
-        watchState.active = false;
-        watchState.hadSubstantiveRun = false;
-        watchState.step = 0;
-        watchState.unchangedRefreshStreak = 0;
-        watchState.statusLabel = 'COMPLETED';
-        idleSinceTs = 0;
-        clearRefreshTimer();
-        stopScrollLoop(true);
-        saveWatchSession(currentPath, watchState);
-        updateGlobalTabRegistry('COMPLETED', snap);
-
-        if (didRun && trulyCompleted) {
-          emitLowNoiseNotification('COMPLETED', snap);
-        }
+        commitTerminalLatch('COMPLETED', explicitFinalizedDom ? '显式定稿完成' : '');
+        return;
       }
     }
 
@@ -5359,7 +5658,7 @@
   const initialDefaultsCfg = loadDefaultsCfg();
 
   const state = {
-    version: '1.13.0',
+    version: '1.14.0',
     tabId,
     enabled: loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED),
     blockDanger: loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER),
@@ -6346,7 +6645,7 @@
   }
 
   const URGENT_NODE_SELECTOR = [
-    'remy-confirmation-card-v2', 'remy-confirmation-card', 'tool-confirmation-card',
+    'remy-confirmation-card-v2', 'remy-confirmation-card', 'tool-confirmation-card', 'gem-banner[data-test-id="consent-card-banner"]',
     'confirmation-card', 'mcp-consent-card', 'actuation-consent-card',
     'agentic-confirmation-widget', '.attachment-container.action-card', 'action-card',
     'remy-subagents-status-row', '.cdk-overlay-pane',

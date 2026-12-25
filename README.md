@@ -1,31 +1,22 @@
 # Gemini Web Auto-Confirm (`gemini_auto_confirm.user.js`)
 
-Full-Auto Gemini Web (`https://gemini.google.com/*`) Task & Chat Mode assistant (**v1.13.0**) for Violentmonkey, Tampermonkey, Safarier, and MV3 `world: "MAIN"` browser extensions.
+Full-Auto Gemini Web (`https://gemini.google.com/*`) Task & Chat Mode assistant (**v1.14.0**) for Violentmonkey, Tampermonkey, Safarier, and MV3 `world: "MAIN"` browser extensions.
 
 ## One-Click Install / Auto-Update
 
 - **GitHub Latest Release (Recommended)**: [`gemini_auto_confirm.user.js`](https://github.com/acam-infra/gemini-auto-confirm/releases/latest/download/gemini_auto_confirm.user.js)
-- **jsDelivr Fastly CDN Mirror**: [`gemini_auto_confirm.user.js` (`v1.13.0`)](https://fastly.jsdelivr.net/gh/acam-infra/gemini-auto-confirm@v1.13.0/gemini_auto_confirm.user.js)
+- **jsDelivr Fastly CDN Mirror**: [`gemini_auto_confirm.user.js` (`v1.14.0`)](https://fastly.jsdelivr.net/gh/acam-infra/gemini-auto-confirm@v1.14.0/gemini_auto_confirm.user.js)
 
-## What's New in v1.13.0
+## What's New in v1.14.0
 
-- **Configurable Default Behavior (Mode + Model + Thinking Effort)**:
-  - **Default Mode (`默认模式`)**: Choose **`任务 (Task)`**, **`对话 (Chat)`**, or **`保持默认 (不切)`** for new `/app` conversations, with bidirectional respect when you manually toggle `对话` / `任务`.
-  - **Default Model (`默认模型`)**: Choose **`Neon`**, **`Carbon`**, **`Helium`**, **`Argon`**, **`自动 / Auto`** (Chat mode), **`Pro`**, **`Flash`**, **`Thinking`**, **`保持默认 (不切)`**, any **dynamically discovered model** from your account's dropdown menu, or a **custom keyword / 16-hex `data-mode-id`**.
-  - **Default Chat Thinking Effort (`对话思考`)**: Choose **`高 (High)`**, **`中 (Medium)`**, **`低 (Low)`**, or **`保持默认 (不切)`** with `BardVeMetadataKey` enum + bilingual label matching.
-  - **In-Page Visual Selector & Apply Now (`↺ 立即应用`)**: Click the bottom-right status pill to open the control panel (100% Trusted Types / CSP safe, zero `innerHTML`), switch dropdowns with instant cross-tab `BroadcastChannel` + `localStorage` sync, and seamlessly migrate legacy `v1.9`–`v1.12` settings.
-- **Swarm Auto-Confirm Hardening (v1.12+)**:
-  - Unmount-stable DOM `WeakMap` fingerprints, background-tab 60s throttle escape, `<action-card>` & blocked `<remy-subagents-status-row>` auto-expand, full pointer+mouse event chain, and route-generation isolation.
-
-## Console / Automation API (`window.__geminiAutoConfirm`)
-
-```js
-window.__geminiAutoConfirm.getDefaultsConfig();
-window.__geminiAutoConfirm.getDiscoveredModels();
-window.__geminiAutoConfirm.setDefaultsConfig({
-  mode: 'task',    // 'task' | 'chat' | 'keep'
-  model: 'carbon', // 'neon' | 'carbon' | 'helium' | 'argon' | 'auto' | 'keep' | 'id:<modeId>' | 'text:<kw>'
-  effort: 'high',  // 'high' | 'medium' | 'low' | 'keep'
-});
-window.__geminiAutoConfirm.applyDefaultsNow();
-```
+- **Stale `sidebar-in-progress` / `aria-busy` Penetration & Infinite-Refresh Elimination**:
+  - Penetrates stale `sidebar-in-progress`, `.hotline-card-live-region[aria-busy="true"]`, and zombie `.response-footer.animated` in both foreground and background once explicit finalized DOM markers (`.response-footer.complete`, `follow-up` quick-reply buttons, or `remy-goal-status-footer`) mount with zero active stop/subagent/confirm signals (~3.5s fast completion instead of 35s–75s).
+  - Caps `unchangedRefreshStreak` even when `sidebar-in-progress` lingers with `stop=false`, eliminating infinite background reloads, and excludes `accounts.google.com/SignOutOptions` avatar links from sidebar scans.
+- **Backend Error / Delay / Interrupted Banner Detection (`⚠️ 响应延迟中断` / `⚠️ 请求异常中断`)**:
+  - Detects terminal error/delay turns (such as `"Gemini encountered a delay while processing the request."`, `"Something went wrong"`, timeout/rate-limit banners) without false-triggering on quoted code blocks, immediately latching `ERROR` and cancelling auto-refresh / blind `continue` loops.
+- **3-Tier Active vs Quiet-Wait vs Suspected-Stall Visual Grading**:
+  - Clearly distinguishes real streaming/thinking (`🟢 运行中` / `🧠 深入思考`) from silent background waiting (`🟡 静默等待` after 45s without `stop-button`) and long silent stalls (`🟠 疑似卡死` after 10m+ without progress), while tracking `<remy-subagents-status-row>` (`subagents-running` / `subagents-blocked` vs `check_circle` done).
+- **60-Second Background Trace Oscillation Elimination (`completedLatch`)**:
+  - Persists a session-scoped terminal completion/error latch (`completedLatch`) across 60s Chrome background timer wakeups; unlocks immediately only on genuine new turns, `stop-button`, `pending-request`, `pending-confirm`, or trusted user Send / FollowUp (`"是"`) clicks.
+- **Configurable Default Behavior (v1.13+)**:
+  - Selectable **Default Mode** (`Task` / `Chat` / `Keep`), **Default Model** (`Neon` / `Carbon` / `Helium` / `Argon` / `Auto` / `Keep` + live dropdown discovery & custom matcher), and **Chat Thinking Effort** (`High` / `Medium` / `Low` / `Keep`).
