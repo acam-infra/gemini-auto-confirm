@@ -1,13 +1,18 @@
 # Gemini Web Auto-Confirm (`gemini_auto_confirm.user.js`)
 
-Full-Auto Gemini Web (`https://gemini.google.com/*`) Task & Chat Mode assistant (**v1.17.1**) for Violentmonkey, Tampermonkey, Safarier, and MV3 `world: "MAIN"` browser extensions.
+Full-Auto Gemini Web (`https://gemini.google.com/*`) Task & Chat Mode assistant (**v1.17.2**) for Violentmonkey, Tampermonkey, Safarier, and MV3 `world: "MAIN"` browser extensions.
 
 ## One-Click Install / Auto-Update
 
 - **GitHub Latest Release (Recommended)**: [`gemini_auto_confirm.user.js`](https://github.com/acam-infra/gemini-auto-confirm/releases/latest/download/gemini_auto_confirm.user.js)
-- **jsDelivr Fastly CDN Mirror**: `https://fastly.jsdelivr.net/gh/acam-infra/gemini-auto-confirm@v1.17.1/gemini_auto_confirm.user.js`
+- **jsDelivr Fastly CDN Mirror**: `https://fastly.jsdelivr.net/gh/acam-infra/gemini-auto-confirm@v1.17.2/gemini_auto_confirm.user.js`
 
-## What's New in v1.17.1 (Background `.pending` Card Penetration & Multi-Agent Swarm Progression Fix)
+## What's New in v1.17.2 (Live-Telemetry Hardening + Background `.pending` Penetration & Multi-Agent Swarm Progression Fix)
+
+- **Zero-Leak `ProcessSession` Tracker & Zero-False-Nudge `.pending` Guard (`v1.17.2`)**:
+  - Replaced unbounded `activeProcessSessions` counter with TTL-pruned session token tracking (`loadend` + `xhr.open()` re-open cleanup + `try/catch` send guard + 15s freshness gate `hasLiveProcessSession()`), eliminating live-observed `activeProcessSessions` counter leaks that could blind `DELAY` detection.
+  - Stopped `nudgeUnhydratedConfirmCards()` and `inspectConversationContent()` from misclassifying already-confirmed (disabled) `.pending` cards and their residual `<p class="pending">` prompt as unhydrated cards, eliminating redundant background hydration nudges and reloads after successful `.pending` clicks.
+  - Added `gacPendingClicks` and `gacStatus` to `documentElement.dataset` for cross-world (`USER_SCRIPT` ↔ `MAIN`) telemetry visibility.
 
 - **Background `rAF`-Frozen `.pending` Confirmation Card Penetration**:
   - In hidden Chromium tabs (`document.hidden === true`), `requestAnimationFrame` freezes at 0 FPS, leaving Gemini's streaming reveal wrappers (`div.attachment-container.action-card.pending` / `response-element.no-md.pending`) stuck at `display: none` even after `<remy-confirmation-card-v2>` and its enabled `允许` button are fully hydrated in the DOM.

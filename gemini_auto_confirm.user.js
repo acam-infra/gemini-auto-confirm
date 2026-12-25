@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Confirm (Tasks / MCP)
 // @namespace    https://gemini.google.com/
-// @version      1.17.1
-// @description  Full-Auto Gemini Web Task/Chat assistant (v1.17): Background rAF-frozen .pending card penetration, multi-agent Swarm concurrent verification (activeVerifyPolls + drainSeq isolation + zero-clobber pace timer), atomic action-group button selection, safe subagent expand & Swarm DELAY latch guard, plus v1.16/v1.15/v1.14/v1.13 features
+// @version      1.17.2
+// @description  Full-Auto Gemini Web Task/Chat assistant (v1.17.2): Background rAF-frozen .pending card penetration, multi-agent Swarm concurrent verification (activeVerifyPolls + drainSeq isolation), zero-leak ProcessSession tracker, zero-false-nudge confirmed .pending guard, atomic action-group click & Swarm DELAY latch guard
 // @match        https://gemini.google.com/*
 // @grant        none
 // @run-at       document-start
@@ -15,7 +15,7 @@
 (() => {
   'use strict';
 
-  // v1.16: 零修改被动网络嗅探器（document-start 最早挂载，热更新幂等复用，不消费原始响应流）
+  // v1.16/v1.17.2: 零修改被动网络嗅探器（document-start 最早挂载，热更新幂等复用，不消费原始响应流；增加 loadend/re-open/TTL 防计数泄漏）
   const NET_SNIFFER_KEY = '__gacNetSnifferV116';
   const netState = window[NET_SNIFFER_KEY] || {
     installed: false,
@@ -30,7 +30,36 @@
     activeProcessSessions: 0,
     onSignal: null,
   };
+  if (!netState.activeSessionTokens || typeof netState.activeSessionTokens.set !== 'function') {
+    netState.activeSessionTokens = new Map();
+    // 若是从 v1.16 热重载继承的陈旧泄漏计数，清零避免永久污染 DELAY/卸载判定
+    if (netState.activeProcessSessions > 0 && Date.now() - (netState.lastProcessSessionTs || 0) > 15000) {
+      netState.activeProcessSessions = 0;
+    }
+  }
   window[NET_SNIFFER_KEY] = netState;
+
+  let nextNetSessionToken = 1;
+  function pruneStaleProcessSessions(now = Date.now()) {
+    const tokens = netState.activeSessionTokens;
+    if (tokens && typeof tokens.forEach === 'function') {
+      for (const [tok, ts] of Array.from(tokens.entries())) {
+        if (now - ts > 120000) tokens.delete(tok);
+      }
+      if (tokens.size > 0 || netState.v1172Tracker) {
+        netState.activeProcessSessions = tokens.size;
+      } else if (netState.activeProcessSessions > 0 && now - (netState.lastProcessSessionTs || 0) > 45000) {
+        netState.activeProcessSessions = 0;
+      }
+    }
+  }
+
+  function hasLiveProcessSession(maxIdleMs = 15000) {
+    const now = Date.now();
+    pruneStaleProcessSessions(now);
+    const recentTs = netState.lastProcessSessionTs || 0;
+    return (netState.activeProcessSessions > 0 && now - recentTs < maxIdleMs) || (recentTs > 0 && now - recentTs < 6000);
+  }
 
   function classifyGeminiNetUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -71,6 +100,7 @@
 
   if (!netState.installed) {
     netState.installed = true;
+    netState.v1172Tracker = true;
     try {
       const origFetch = window.fetch;
       if (typeof origFetch === 'function') {
@@ -82,14 +112,25 @@
           const kind = classifyGeminiNetUrl(url);
           const p = origFetch.apply(this, arguments);
           if (kind && p && typeof p.then === 'function') {
-            if (kind === 'processSession') netState.activeProcessSessions += 1;
+            let tok = 0;
+            if (kind === 'processSession') {
+              tok = nextNetSessionToken++;
+              netState.activeSessionTokens.set(tok, Date.now());
+              pruneStaleProcessSessions();
+            }
+            const done = () => {
+              if (tok) {
+                netState.activeSessionTokens.delete(tok);
+                pruneStaleProcessSessions();
+              }
+            };
             p.then(
               () => {
-                if (kind === 'processSession') netState.activeProcessSessions = Math.max(0, netState.activeProcessSessions - 1);
+                done();
                 recordGeminiNetSignal(kind, 'fetch-resolve');
               },
               () => {
-                if (kind === 'processSession') netState.activeProcessSessions = Math.max(0, netState.activeProcessSessions - 1);
+                done();
               }
             );
           }
@@ -104,28 +145,41 @@
         const origSend = xhrProto.send;
         xhrProto.open = function gacWrappedXhrOpen(method, url) {
           try {
+            if (typeof this.__gacDecActive === 'function') {
+              this.__gacDecActive();
+            }
             this.__gacNetKind = classifyGeminiNetUrl(typeof url === 'string' ? url : String(url || ''));
           } catch {}
           return origOpen.apply(this, arguments);
         };
         xhrProto.send = function gacWrappedXhrSend() {
           const kind = this.__gacNetKind;
+          let decActive = null;
           if (kind) {
             let lastProgTs = 0;
-            let activeCounted = false;
+            let tok = 0;
             if (kind === 'processSession') {
-              netState.activeProcessSessions += 1;
-              activeCounted = true;
+              if (typeof this.__gacDecActive === 'function') this.__gacDecActive();
+              tok = nextNetSessionToken++;
+              netState.activeSessionTokens.set(tok, Date.now());
+              pruneStaleProcessSessions();
             }
-            const decActive = () => {
-              if (activeCounted) {
-                activeCounted = false;
-                netState.activeProcessSessions = Math.max(0, netState.activeProcessSessions - 1);
+            decActive = () => {
+              if (tok) {
+                const t = tok;
+                tok = 0;
+                netState.activeSessionTokens.delete(t);
+                pruneStaleProcessSessions();
+              }
+              if (this.__gacDecActive === decActive) {
+                this.__gacDecActive = null;
               }
             };
+            this.__gacDecActive = decActive;
             try {
               this.addEventListener('progress', () => {
                 const now = Date.now();
+                if (tok) netState.activeSessionTokens.set(tok, now);
                 if (now - lastProgTs >= 450) {
                   lastProgTs = now;
                   recordGeminiNetSignal(kind, 'xhr-progress');
@@ -135,12 +189,18 @@
                 decActive();
                 recordGeminiNetSignal(kind, 'xhr-load');
               });
+              this.addEventListener('loadend', decActive);
               this.addEventListener('error', decActive);
               this.addEventListener('abort', decActive);
               this.addEventListener('timeout', decActive);
             } catch {}
           }
-          return origSend.apply(this, arguments);
+          try {
+            return origSend.apply(this, arguments);
+          } catch (err) {
+            if (decActive) decActive();
+            throw err;
+          }
         };
       }
     } catch {}
@@ -3074,11 +3134,9 @@
       const confirmPromptParagraphs = Array.from(
         last.querySelectorAll('p.pending, span.pending, .markdown-main-panel p')
       ).filter((p) => /您确定要继续执行此操作吗|Are you sure you want to continue/i.test(p.textContent || p.innerText || ''));
-      const hasConfirmPromptPendingP =
-        (confirmCardCount === 0 && confirmPromptParagraphs.length > 0) ||
-        Array.from(last.querySelectorAll('p.pending, span.pending')).some((p) =>
-          /您确定要继续执行此操作吗|Are you sure you want to continue/i.test(p.textContent || p.innerText || '')
-        );
+      // v1.17.2: 仅当确认卡片尚未水合 (confirmCardCount === 0) 时才把残留 p.pending 视为未水合确认卡；
+      // 若卡片已水合并在后台被穿透点击（按钮已 disabled），绝不再因后台 rAF 未揭开 p.pending 而误触发快刷重载
+      const hasConfirmPromptPendingP = confirmCardCount === 0 && confirmPromptParagraphs.length > 0;
       hasUnhydratedConfirmCard = unhydratedActionCards.length > 0 || hasConfirmPromptPendingP || blockedSubagentCount > 0;
 
       lastRespIsConfirmOnly = (confirmCardCount > 0 || hasUnhydratedConfirmCard) && pureAnswerText.length < 15 && !hasGoalFooter;
@@ -5325,6 +5383,8 @@
       root.dataset.gacVersion = String(state.version || '');
       root.dataset.gacClicks = String(state.clickedCount || 0);
       root.dataset.gacRunClicks = String((typeof watchState !== 'undefined' && watchState?.totalClickedInRun) || 0);
+      root.dataset.gacPendingClicks = String((typeof bgEngineStats !== 'undefined' && bgEngineStats?.pendingHiddenClicks) || 0);
+      root.dataset.gacStatus = String((typeof watchState !== 'undefined' && watchState?.statusLabel) || '');
       root.dataset.gacDangerBlocked = String(lastDangerBlockedCount || 0);
       root.dataset.gacEnabled = state.enabled ? '1' : '0';
       root.dataset.gacBlockDanger = state.blockDanger ? '1' : '0';
@@ -5866,13 +5926,13 @@
       renderBadgeText();
     };
 
-    // ==================== v1.14/v1.17 终态错误 / 延迟中断优先识别（多 Agent Swarm 活跃确认或 ProcessSession 仍在推送时不误锁 ERROR） ====================
+    // ==================== v1.14/v1.17.2 终态错误 / 延迟中断优先识别（多 Agent Swarm 活跃确认或近期活跃 ProcessSession 仍在推送时不误锁 ERROR） ====================
     const swarmStillActiveForDelay =
       activeVerifyPolls.size > 0 ||
       confirmQueueDraining ||
       confirmClickQueue.length > 0 ||
       (now - lastClickTs < 15000) ||
-      (snap.terminalErrorKind === 'DELAY' && netState.activeProcessSessions > 0);
+      (snap.terminalErrorKind === 'DELAY' && hasLiveProcessSession(15000));
     if (snap.hasTerminalError && !hasHardActiveLocalSignal && !snap.thinkingIsActive && !swarmStillActiveForDelay) {
       commitTerminalLatch('ERROR', snap.terminalErrorText || snap.terminalErrorKind, snap.terminalErrorKind);
       return;
@@ -6133,12 +6193,14 @@
     const responses = document.querySelectorAll('model-response');
     const last = responses.length > 0 ? responses[responses.length - 1] : null;
     if (!last) return false;
+    // v1.17.2: 仅当卡片内确实 0 个按钮（未水合）时才触发水合 nudge；已点击置灰的 .pending 确认卡不再误判为未水合
     const unhydratedCard = queryAllWithShallowShadow(
       last,
-      '.attachment-container.action-card.pending, .attachment-container.action-card, action-card, remy-subagents-status-row',
+      '.attachment-container.action-card.pending, .attachment-container.action-card, action-card',
       4
-    ).find((el) => queryAllWithShallowShadow(el, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 3).length === 0);
-    const pendingPrompt = !unhydratedCard
+    ).find((el) => queryAllWithShallowShadow(el, 'button, [role="button"]', 3).length === 0);
+    const hasHydratedCardInLast = queryAllWithShallowShadow(last, CARD_ORDINAL_SELECTOR, 4).length > 0;
+    const pendingPrompt = !unhydratedCard && !hasHydratedCardInLast
       ? Array.from(last.querySelectorAll('p.pending, span.pending')).find((p) => CONFIRM_PROMPT_TEXT_RE.test(p.textContent || p.innerText || ''))
       : null;
     const target = unhydratedCard || pendingPrompt;
@@ -6332,7 +6394,7 @@
   const initialDefaultsCfg = loadDefaultsCfg();
 
   const state = {
-    version: '1.17.1',
+    version: '1.17.2',
     tabId,
     enabled: loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED),
     blockDanger: loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER),
@@ -6757,18 +6819,21 @@
           queueDraining: confirmQueueDraining,
           activeVerifyCount: activeVerifyPolls.size,
         },
-        networkEngine: {
-          installed: !!netState.installed,
-          lastServerActivityTs: netState.lastServerActivityTs,
-          lastProcessSessionTs: netState.lastProcessSessionTs,
-          lastBatchExecuteTs: netState.lastBatchExecuteTs,
-          lastPunctualTs: netState.lastPunctualTs,
-          processSessionEvents: netState.processSessionEvents,
-          batchExecuteEvents: netState.batchExecuteEvents,
-          punctualEvents: netState.punctualEvents,
-          networkWakeTriggers: netState.networkWakeTriggers,
-          activeProcessSessions: netState.activeProcessSessions,
-        },
+        networkEngine: (() => {
+          pruneStaleProcessSessions();
+          return {
+            installed: !!netState.installed,
+            lastServerActivityTs: netState.lastServerActivityTs,
+            lastProcessSessionTs: netState.lastProcessSessionTs,
+            lastBatchExecuteTs: netState.lastBatchExecuteTs,
+            lastPunctualTs: netState.lastPunctualTs,
+            processSessionEvents: netState.processSessionEvents,
+            batchExecuteEvents: netState.batchExecuteEvents,
+            punctualEvents: netState.punctualEvents,
+            networkWakeTriggers: netState.networkWakeTriggers,
+            activeProcessSessions: netState.activeProcessSessions,
+          };
+        })(),
         contentSnapshot: snap,
         watch: {
           ...watchState,
@@ -7003,10 +7068,10 @@
       });
       return remaining.length === 0;
     }
-    // 卡片与按钮同时卸载：会话活跃、后台网络刚推送或存在活跃 ProcessSession 时确认（避免后台步骤间隙误报 unknown）
+    // 卡片与按钮同时卸载：会话活跃、后台网络刚推送或存在近期活跃 ProcessSession 时确认（防旧计数泄漏误判）
     return !!(
       watchState.active ||
-      netState.activeProcessSessions > 0 ||
+      hasLiveProcessSession(15000) ||
       (Date.now() - netState.lastServerActivityTs < 15000) ||
       findActiveStopButton() ||
       detectRunningSignals().length > 0
