@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Confirm (Tasks / MCP)
 // @namespace    https://gemini.google.com/
-// @version      1.15.0
-// @description  Full-Auto Gemini Web Task/Chat assistant (v1.15): Zero-focus & background-tab unthrottled auto-confirm (MessageChannel + BroadcastChannel bg-pulse + active-task WebRTC anti-freeze keepalive + hydration nudge), plus v1.14 status accuracy & v1.13 configurable defaults
+// @version      1.16.0
+// @description  Full-Auto Gemini Web Task/Chat assistant (v1.16): Document-start passive network sniffer (ProcessSession/batchexecute/Punctual wake), background Pointer+Click reliability, all-hidden bg-pulse & post-refresh scroll, textContent danger guard, plus v1.15.1/v1.14/v1.13 features
 // @match        https://gemini.google.com/*
 // @grant        none
-// @run-at       document-idle
+// @run-at       document-start
 // @downloadURL  https://github.com/acam-infra/gemini-auto-confirm/releases/latest/download/gemini_auto_confirm.user.js
 // @homepageURL  https://github.com/acam-infra/gemini-auto-confirm
 // @supportURL   https://github.com/acam-infra/gemini-auto-confirm/issues
@@ -15,6 +15,138 @@
 (() => {
   'use strict';
 
+  // v1.16: 零修改被动网络嗅探器（document-start 最早挂载，热更新幂等复用，不消费原始响应流）
+  const NET_SNIFFER_KEY = '__gacNetSnifferV116';
+  const netState = window[NET_SNIFFER_KEY] || {
+    installed: false,
+    lastServerActivityTs: 0,
+    lastProcessSessionTs: 0,
+    lastBatchExecuteTs: 0,
+    lastPunctualTs: 0,
+    processSessionEvents: 0,
+    batchExecuteEvents: 0,
+    punctualEvents: 0,
+    networkWakeTriggers: 0,
+    activeProcessSessions: 0,
+    onSignal: null,
+  };
+  window[NET_SNIFFER_KEY] = netState;
+
+  function classifyGeminiNetUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return null;
+    if (rawUrl.includes('/v1/processSession') || rawUrl.includes('GeminiWebService/ProcessSession') || rawUrl.includes('StreamGenerate')) {
+      return 'processSession';
+    }
+    if (rawUrl.includes('/_/BardChatUi/data/batchexecute')) {
+      if (/(?:rpcids=|%2C|,)(?:hNvQHb|mXV10b|C3Ol1d|MaZiqc|k81mDb|xNfTUc)/i.test(rawUrl)) {
+        return 'batchexecute-task';
+      }
+      return 'batchexecute';
+    }
+    if (rawUrl.includes('signaler-pa.clients6.google.com/punctual/')) {
+      return 'punctual';
+    }
+    return null;
+  }
+
+  function recordGeminiNetSignal(kind, phase) {
+    const now = Date.now();
+    netState.lastServerActivityTs = now;
+    if (kind === 'processSession') {
+      netState.lastProcessSessionTs = now;
+      netState.processSessionEvents += 1;
+    } else if (kind === 'batchexecute-task' || kind === 'batchexecute') {
+      netState.lastBatchExecuteTs = now;
+      netState.batchExecuteEvents += 1;
+    } else if (kind === 'punctual') {
+      netState.lastPunctualTs = now;
+      netState.punctualEvents += 1;
+    }
+    if (typeof netState.onSignal === 'function') {
+      try {
+        netState.onSignal(kind, phase, now);
+      } catch {}
+    }
+  }
+
+  if (!netState.installed) {
+    netState.installed = true;
+    try {
+      const origFetch = window.fetch;
+      if (typeof origFetch === 'function') {
+        window.fetch = function gacWrappedFetch(input, init) {
+          let url = '';
+          try {
+            url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : '');
+          } catch {}
+          const kind = classifyGeminiNetUrl(url);
+          const p = origFetch.apply(this, arguments);
+          if (kind && p && typeof p.then === 'function') {
+            if (kind === 'processSession') netState.activeProcessSessions += 1;
+            p.then(
+              () => {
+                if (kind === 'processSession') netState.activeProcessSessions = Math.max(0, netState.activeProcessSessions - 1);
+                recordGeminiNetSignal(kind, 'fetch-resolve');
+              },
+              () => {
+                if (kind === 'processSession') netState.activeProcessSessions = Math.max(0, netState.activeProcessSessions - 1);
+              }
+            );
+          }
+          return p;
+        };
+      }
+    } catch {}
+    try {
+      const xhrProto = typeof XMLHttpRequest === 'function' ? XMLHttpRequest.prototype : null;
+      if (xhrProto && typeof xhrProto.open === 'function' && typeof xhrProto.send === 'function') {
+        const origOpen = xhrProto.open;
+        const origSend = xhrProto.send;
+        xhrProto.open = function gacWrappedXhrOpen(method, url) {
+          try {
+            this.__gacNetKind = classifyGeminiNetUrl(typeof url === 'string' ? url : String(url || ''));
+          } catch {}
+          return origOpen.apply(this, arguments);
+        };
+        xhrProto.send = function gacWrappedXhrSend() {
+          const kind = this.__gacNetKind;
+          if (kind) {
+            let lastProgTs = 0;
+            let activeCounted = false;
+            if (kind === 'processSession') {
+              netState.activeProcessSessions += 1;
+              activeCounted = true;
+            }
+            const decActive = () => {
+              if (activeCounted) {
+                activeCounted = false;
+                netState.activeProcessSessions = Math.max(0, netState.activeProcessSessions - 1);
+              }
+            };
+            try {
+              this.addEventListener('progress', () => {
+                const now = Date.now();
+                if (now - lastProgTs >= 450) {
+                  lastProgTs = now;
+                  recordGeminiNetSignal(kind, 'xhr-progress');
+                }
+              });
+              this.addEventListener('load', () => {
+                decActive();
+                recordGeminiNetSignal(kind, 'xhr-load');
+              });
+              this.addEventListener('error', decActive);
+              this.addEventListener('abort', decActive);
+              this.addEventListener('timeout', decActive);
+            } catch {}
+          }
+          return origSend.apply(this, arguments);
+        };
+      }
+    } catch {}
+  }
+
+  function startGeminiAutoConfirmMain() {
   // 若同一页面热更新重注入，先卸载旧实例的定时器、锁、事件监听与 Observer，避免双实例并存抖动
   if (window.__geminiAutoConfirm && typeof window.__geminiAutoConfirm.__teardown === 'function') {
     try {
@@ -288,6 +420,10 @@
   }
   window.addEventListener('keydown', (e) => { if (e && e.isTrusted && !isOwnUiEventTarget(e.target)) markUserInteraction(); markEditorTypingIfApplicable(e); }, { capture: true, passive: true });
   window.addEventListener('input', markEditorTypingIfApplicable, { capture: true, passive: true });
+  window.addEventListener('gemini-auto-confirm:reset-latch', () => {
+    lastTrustedUserSubmitTs = Date.now();
+    clearTerminalCompletionLatch('programmatic-submit');
+  });
   window.addEventListener('mousedown', (e) => { if (e && e.isTrusted && !isOwnUiEventTarget(e.target)) markUserInteraction(); }, { capture: true, passive: true });
   window.addEventListener('wheel', (e) => { if (e && e.isTrusted && !isOwnUiEventTarget(e.target)) markUserInteraction(); }, { capture: true, passive: true });
   window.addEventListener('pointerdown', (e) => { if (e && e.isTrusted && !isOwnUiEventTarget(e.target)) markUserInteraction(); }, { capture: true, passive: true });
@@ -1945,7 +2081,7 @@
 
   function isBlockedByDangerGuard(card) {
     if (!state.blockDanger) return false;
-    const cardText = card?.innerText || '';
+    const cardText = (card?.textContent || card?.innerText || '');
     return DANGER_RE.test(cardText);
   }
 
@@ -2011,6 +2147,7 @@
   // 且在后台/非聚焦首击时不强依赖 OS 窗口焦点 focus()，二次重试或非原生 [role="button"] 派发完整 Pointer + Mouse + Click 序列
   function dispatchRobustClick(btn, { fallbackPointer = false, scroll = true } = {}) {
     if (!btn || !btn.isConnected) return false;
+    const isBackgroundOrUnfocused = !!document.hidden || !isTabActivelyFocused();
     if (scroll) {
       try {
         if (!isUserActivelyTypingOrInteracting(5000) && typeof btn.scrollIntoView === 'function') {
@@ -2019,12 +2156,13 @@
       } catch {}
     }
     try {
-      if ((isTabActivelyFocused() || fallbackPointer) && typeof btn.focus === 'function') {
+      if ((isTabActivelyFocused() || fallbackPointer || document.hidden) && typeof btn.focus === 'function') {
         btn.focus({ preventScroll: true });
       }
     } catch {}
     const isNativeButton = (btn.tagName || '').toUpperCase() === 'BUTTON';
-    if (!fallbackPointer && isNativeButton) {
+    // 前台聚焦且首击原生按钮走最轻量的 btn.click()；后台/失焦态或重试统一派发完整 Pointer+Mouse+btn.click()（仅触发一次 click）
+    if (!fallbackPointer && !isBackgroundOrUnfocused && isNativeButton) {
       btn.click();
       return true;
     }
@@ -2032,8 +2170,8 @@
       const rect = typeof btn.getBoundingClientRect === 'function' ? btn.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
       const hasRect = rect.width > 0 && rect.height > 0;
       const coords = {
-        clientX: hasRect ? Math.round(rect.left + rect.width / 2) : 0,
-        clientY: hasRect ? Math.round(rect.top + rect.height / 2) : 0,
+        clientX: hasRect ? Math.round(rect.left + rect.width / 2) : 1,
+        clientY: hasRect ? Math.round(rect.top + rect.height / 2) : 1,
         bubbles: true,
         cancelable: true,
         composed: true,
@@ -2041,13 +2179,13 @@
         button: 0,
       };
       if (typeof PointerEvent === 'function') {
-        btn.dispatchEvent(new PointerEvent('pointerdown', { ...coords, buttons: 1, isPrimary: true, pointerType: 'mouse' }));
+        btn.dispatchEvent(new PointerEvent('pointerdown', { ...coords, pointerId: 1, buttons: 1, isPrimary: true, pointerType: 'mouse' }));
       }
       if (typeof MouseEvent === 'function') {
         btn.dispatchEvent(new MouseEvent('mousedown', { ...coords, buttons: 1, detail: 1 }));
       }
       if (typeof PointerEvent === 'function') {
-        btn.dispatchEvent(new PointerEvent('pointerup', { ...coords, buttons: 0, isPrimary: true, pointerType: 'mouse' }));
+        btn.dispatchEvent(new PointerEvent('pointerup', { ...coords, pointerId: 1, buttons: 0, isPrimary: true, pointerType: 'mouse' }));
       }
       if (typeof MouseEvent === 'function') {
         btn.dispatchEvent(new MouseEvent('mouseup', { ...coords, buttons: 0, detail: 1 }));
@@ -2179,6 +2317,12 @@
   const DIALOG_CONFIRM_CONTEXT_RE = /(?:confirm|allow|approve|permission|authorize|continue|tool|command|execute|subagent|agent|确认|允许|批准|授权|权限|继续|执行|工具|命令|子智能体)/i;
 
   function findConfirmButtons() {
+    try {
+      if (sessionStorage.getItem('gemini_auto_confirm_tab_enabled') === '0') {
+        lastDangerBlockedCount = 0;
+        return [];
+      }
+    } catch {}
     const candidates = [];
     const dangerBlockedCards = [];
     const seenBtns = new Set();
@@ -3333,15 +3477,8 @@
     stopScrollLoop(false);
     scrollUserCancelled = false;
 
-    if (document.hidden) {
-      performScrollOnce();
-      watchState.scrollPending = true;
-      watchState.deferredScrollUntilVisible = true;
-      saveWatchSession(watchState.pathname, watchState);
-      return;
-    }
-
-    watchState.deferredScrollUntilVisible = false;
+    // v1.16: 后台标签页刷新后不再直接退出滚底，允许后台持续滚底催水合（同时保留切回前台兜底标记）
+    watchState.deferredScrollUntilVisible = !!document.hidden;
     saveWatchSession(watchState.pathname, watchState);
 
     const startedAt = Date.now();
@@ -3368,12 +3505,8 @@
         return;
       }
       if (document.hidden) {
-        stopScrollLoop(false);
-        watchState.scrollPending = true;
+        // 后台态继续执行滚底，但保留 deferredScrollUntilVisible 以便用户切回前台时再补滚一次
         watchState.deferredScrollUntilVisible = true;
-        saveWatchSession(watchState.pathname, watchState);
-        cleanupListeners();
-        return;
       }
 
       const res = performScrollOnce();
@@ -4827,6 +4960,7 @@
         stepRecoveryAttemptSeq === myAttemptId &&
         state.enabled &&
         state.stepRecoveryConfig?.enabled &&
+        loadStepRecoveryCfg().enabled &&
         location.pathname === targetPath &&
         currentPath === targetPath &&
         stepRecoveryState.pathname === targetPath &&
@@ -5181,6 +5315,7 @@
   }
 
   function scheduleExponentialRefresh() {
+    try { if (localStorage.getItem(STORAGE_KEY_AUTO_REFRESH) === '0') { clearRefreshTimer(); return; } } catch {}
     if (!state.autoRefresh || !watchState.active || !watchState.isConversationPage || !watchState.isLeaderTab) {
       clearRefreshTimer();
       return;
@@ -5199,6 +5334,7 @@
   }
 
   function maybeTriggerRefresh() {
+    try { if (localStorage.getItem(STORAGE_KEY_AUTO_REFRESH) === '0') { clearRefreshTimer(); return; } } catch {}
     watchState.isLeaderTab = acquireOrCheckLeader(currentPath);
     if (!state.autoRefresh || !watchState.active || !watchState.isConversationPage || !watchState.isLeaderTab) {
       clearRefreshTimer();
@@ -5803,7 +5939,7 @@
       4
     ).find((el) => queryAllWithShallowShadow(el, 'button:not([disabled]), [role="button"]:not([aria-disabled="true"])', 3).length === 0);
     const pendingPrompt = !unhydratedCard
-      ? Array.from(last.querySelectorAll('p.pending, span.pending')).find((p) => CONFIRM_PROMPT_TEXT_RE.test(p.innerText || ''))
+      ? Array.from(last.querySelectorAll('p.pending, span.pending')).find((p) => CONFIRM_PROMPT_TEXT_RE.test(p.textContent || p.innerText || ''))
       : null;
     const target = unhydratedCard || pendingPrompt;
     if (!target) return false;
@@ -5812,11 +5948,15 @@
     bgEngineStats.hydrationNudges += 1;
     try {
       performScrollOnce();
+      void target.offsetHeight;
       if (typeof target.scrollIntoView === 'function') {
         target.scrollIntoView({ block: 'center', behavior: 'instant' });
       }
       const sc = findChatScroller();
-      if (sc) sc.dispatchEvent(new Event('scroll', { bubbles: false }));
+      if (sc) {
+        void sc.scrollHeight;
+        sc.dispatchEvent(new Event('scroll', { bubbles: false }));
+      }
       window.dispatchEvent(new Event('resize'));
     } catch {}
     return true;
@@ -5859,6 +5999,7 @@
           if (instanceDisposed || !bgEngineStats.keepAliveActive) return;
           bgEngineStats.keepAliveTicks += 1;
           if (document.hidden || !isTabActivelyFocused()) {
+            emitBackgroundPulseIfDue('rtc-keepalive');
             onBackgroundWakeTick('rtc-keepalive');
           }
         };
@@ -5917,6 +6058,38 @@
     }
   }
 
+  function emitBackgroundPulseIfDue(source = 'visible-timer') {
+    if (instanceDisposed || !bc) return false;
+    const now = Date.now();
+    const minGap = source === 'visible-timer' ? (BG_PULSE_INTERVAL_MS - 320) : 1200;
+    if (now - lastBgPulseSeenTs < minGap) return false;
+    lastBgPulseSeenTs = now;
+    bgEngineStats.bgPulseSentCount += 1;
+    try {
+      bc.postMessage({ type: 'bg-pulse', tabId, ts: now, source });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  let lastNetWakeScheduleTs = 0;
+  netState.onSignal = (kind, phase, ts) => {
+    if (instanceDisposed) return;
+    if (kind === 'processSession' || kind === 'batchexecute-task' || kind === 'punctual') {
+      if (document.hidden || !isTabActivelyFocused()) {
+        if (ts - lastNetWakeScheduleTs >= 350) {
+          lastNetWakeScheduleTs = ts;
+          netState.networkWakeTriggers += 1;
+          emitBackgroundPulseIfDue('net-signal');
+          scheduleImmediateTask(() => onBackgroundWakeTick('net-signal'));
+        }
+      } else if (state && state.enabled && (confirmClickQueue.length > 0 || confirmQueueDraining)) {
+        scheduleImmediateTask(() => runConfirmDispatchPass());
+      }
+    }
+  };
+
   let lastBgWakeEvalTs = 0;
   function onBackgroundWakeTick(_source = 'bg-pulse') {
     if (instanceDisposed) return;
@@ -5956,7 +6129,7 @@
   const initialDefaultsCfg = loadDefaultsCfg();
 
   const state = {
-    version: '1.15.0',
+    version: '1.16.0',
     tabId,
     enabled: loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED),
     blockDanger: loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER),
@@ -6301,6 +6474,7 @@
       if (confirmPollIntervalId) clearInterval(confirmPollIntervalId);
       if (bgPulseEmitIntervalId) clearInterval(bgPulseEmitIntervalId);
       if (traceTickIntervalId) clearInterval(traceTickIntervalId);
+      if (netState && netState.onSignal) netState.onSignal = null;
       stopBackgroundKeepAlive();
       urgentTaskQueue.length = 0;
       if (urgentChannel) {
@@ -6377,6 +6551,18 @@
           queueLength: confirmClickQueue.length,
           queueDraining: confirmQueueDraining,
         },
+        networkEngine: {
+          installed: !!netState.installed,
+          lastServerActivityTs: netState.lastServerActivityTs,
+          lastProcessSessionTs: netState.lastProcessSessionTs,
+          lastBatchExecuteTs: netState.lastBatchExecuteTs,
+          lastPunctualTs: netState.lastPunctualTs,
+          processSessionEvents: netState.processSessionEvents,
+          batchExecuteEvents: netState.batchExecuteEvents,
+          punctualEvents: netState.punctualEvents,
+          networkWakeTriggers: netState.networkWakeTriggers,
+          activeProcessSessions: netState.activeProcessSessions,
+        },
         contentSnapshot: snap,
         watch: {
           ...watchState,
@@ -6398,7 +6584,11 @@
 
   function onWindowStorage(e) {
     if (instanceDisposed || !e || !e.key) return;
-    if (e.key === STORAGE_KEY_ENABLED) state.enabled = loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED);
+    if (e.key === STORAGE_KEY_ENABLED) {
+      let tabOv = null;
+      try { tabOv = sessionStorage.getItem('gemini_auto_confirm_tab_enabled'); } catch {}
+      state.enabled = tabOv === '1' ? true : (tabOv === '0' ? false : loadBool(STORAGE_KEY_ENABLED, DEFAULT_ENABLED));
+    }
     else if (e.key === STORAGE_KEY_BLOCK_DANGER) state.blockDanger = loadBool(STORAGE_KEY_BLOCK_DANGER, DEFAULT_BLOCK_DANGER);
     else if (
       e.key === STORAGE_KEY_DEFAULTS_CFG ||
@@ -6423,7 +6613,10 @@
     else if (e.key === STORAGE_KEY_AUTO_FOLLOW_BOTTOM) state.autoFollowBottom = loadBool(STORAGE_KEY_AUTO_FOLLOW_BOTTOM, DEFAULT_AUTO_FOLLOW_BOTTOM);
     else if (e.key === STORAGE_KEY_BADGE_VISIBLE) state.badgeVisible = loadBool(STORAGE_KEY_BADGE_VISIBLE, DEFAULT_BADGE_VISIBLE);
     else if (e.key === STORAGE_KEY_TAB_INDICATOR) state.tabIndicator = loadBool(STORAGE_KEY_TAB_INDICATOR, DEFAULT_TAB_INDICATOR);
-    else if (e.key === STORAGE_KEY_STEP_RECOVERY_CFG) state.stepRecoveryConfig = loadStepRecoveryCfg();
+    else if (e.key === STORAGE_KEY_STEP_RECOVERY_CFG) {
+      state.stepRecoveryConfig = loadStepRecoveryCfg();
+      if (!state.stepRecoveryConfig?.enabled) cancelPendingStepRecoveryTimers('disabled');
+    }
     else if (e.key === STORAGE_KEY_AUTO_REFRESH) {
       state.autoRefresh = loadBool(STORAGE_KEY_AUTO_REFRESH, DEFAULT_AUTO_REFRESH);
       if (!state.autoRefresh) clearRefreshTimer();
@@ -6443,7 +6636,9 @@
       const msg = ev?.data;
       if (!msg || msg.tabId === tabId) return;
       if (msg.type === 'config-sync') {
-        state.enabled = !!msg.enabled;
+        let tabOv = null;
+        try { tabOv = sessionStorage.getItem('gemini_auto_confirm_tab_enabled'); } catch {}
+        state.enabled = tabOv === '1' ? true : (tabOv === '0' ? false : !!msg.enabled);
         state.blockDanger = !!msg.blockDanger;
         state.autoRefresh = !!msg.autoRefresh;
         if (msg.defaultsConfig && typeof msg.defaultsConfig === 'object') {
@@ -7151,14 +7346,12 @@
   // v1.15: 任意可见 Gemini 标签页每 1.5s 向同 Profile 后台标签页广播一次免节流 I/O 脉冲（单脉冲自动去重，多开窗口不放大流量）
   if (bc) {
     bgPulseEmitIntervalId = setInterval(() => {
-      if (instanceDisposed || document.hidden) return;
-      const now = Date.now();
-      if (now - lastBgPulseSeenTs < BG_PULSE_INTERVAL_MS - 320) return;
-      lastBgPulseSeenTs = now;
-      bgEngineStats.bgPulseSentCount += 1;
-      try {
-        bc.postMessage({ type: 'bg-pulse', tabId, ts: now });
-      } catch {}
+      if (instanceDisposed) return;
+      if (!document.hidden) {
+        emitBackgroundPulseIfDue('visible-timer');
+      } else if (bgEngineStats.keepAliveActive || (Date.now() - netState.lastServerActivityTs < 10000)) {
+        emitBackgroundPulseIfDue('hidden-active-timer');
+      }
     }, BG_PULSE_INTERVAL_MS);
   }
 
@@ -7187,4 +7380,11 @@
   ensureTitleObserver();
   evaluateWatchState();
   scheduleScan();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startGeminiAutoConfirmMain, { once: true });
+  } else {
+    startGeminiAutoConfirmMain();
+  }
 })();
